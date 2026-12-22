@@ -2,7 +2,7 @@
 
 Windows 任务栏托盘小工具：在任务栏托盘左侧内联显示键盘、耳机、鼠标/手柄的图标与绿色电量百分比
 （如 `鼠标 91% | 键盘 31% | 耳机 20%`），同时保留托盘图标与电量面板。
-单文件 exe（约 80 KB），只依赖系统自带的 .NET Framework 4.x，无需安装运行时或 SDK。
+单文件 exe（约 83 KB），只依赖系统自带的 .NET Framework 4.x，无需安装运行时或 SDK。
 
 ## 功能
 
@@ -10,6 +10,8 @@ Windows 任务栏托盘小工具：在任务栏托盘左侧内联显示键盘、
   设备间用细竖线分隔；>20% 绿色、≤20% 红色、离线/未知灰显；充电中百分比变蓝并显示醒目的闪电图标。
   悬停高亮并显示各设备名称与电量提示，左键打开面板、右键弹出菜单；
   任务栏/Microsoft Explorer 重启、DPI 或深浅主题切换后自动重建与重排。
+  同时管理主任务栏（`Shell_TrayWnd`）与副屏任务栏（`Shell_SecondaryTrayWnd`）；
+  竖向任务栏会旋转 90° 显示在托盘上方/下方。
 - **托盘显示**：图标按所有在线设备里的最低电量绘制电池，颜色分档（≤20% 红、≤50% 橙、其余绿）；
   鼠标悬停提示各设备电量；≤20% 弹一次「电量偏低」，≤10% 再弹一次「电量极低」气泡提醒。
 - **左键面板**：显示每台设备的名称、类型、电量条、连接信息（蓝牙地址或 USB VID:PID）。
@@ -88,6 +90,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 
 - 使用 `C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe`（.NET Framework 自带）。
 - 源码为 C# 5 语法：不要使用 `$""`、`?.`、`nameof`、表达式体成员。
+- 源码已按职责拆分到 `src\*.cs`（`Program`、`Models`、`Native`、`BatteryReader`、
+  `TaskbarWidget`、`TipForm`、`MenuStyle`、`TrayContext`、`Support`、`PopupForm`），
+  `build.ps1` 会自动编译 `src` 下的全部 `.cs`。
 - 产物：`dist\BatteryTray.exe`。
 
 > 说明：本项目为独立源码仓库，地址：<https://github.com/henryzyc952/battery>。

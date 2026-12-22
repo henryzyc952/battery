@@ -13,11 +13,12 @@ New-Item -ItemType Directory -Force -Path $dist | Out-Null
 $exe = Join-Path $dist 'BatteryTray.exe'
 
 Write-Host "编译: $exe"
+$sources = @(Get-ChildItem -Path (Join-Path $root 'src') -Filter '*.cs' | Sort-Object Name | ForEach-Object { $_.FullName })
 & $csc /nologo /target:winexe /optimize+ /codepage:65001 /platform:anycpu `
     "/out:$exe" `
     "/win32manifest:$root\src\app.manifest" `
     /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll `
-    "$root\src\BatteryTray.cs"
+    $sources
 
 if ($LASTEXITCODE -ne 0) { throw "编译失败，退出码 $LASTEXITCODE" }
 
