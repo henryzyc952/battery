@@ -3172,24 +3172,78 @@ namespace BatteryTray
     // 弹出面板
     // ------------------------------------------------------------------
 
+    // 仿 Docker Desktop 风格的圆角按钮：支持填充色、悬停色、边框与按下态。
+    sealed class RoundedButton : Button
+    {
+        public Color FillColor = Color.White;
+        public Color HoverColor = Color.FromArgb(243, 244, 246);
+        public Color DownColor = Color.FromArgb(233, 236, 240);
+        public Color BorderColor = Color.FromArgb(223, 226, 230);
+        public Color TextColor = Color.FromArgb(31, 35, 40);
+        bool _hover;
+        bool _down;
+
+        public RoundedButton()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            FlatStyle = FlatStyle.Flat;
+            FlatAppearance.BorderSize = 0;
+            BackColor = Color.White;
+            Cursor = Cursors.Hand;
+            UseVisualStyleBackColor = false;
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { _hover = false; _down = false; Invalidate(); base.OnMouseLeave(e); }
+        protected override void OnMouseDown(MouseEventArgs e) { _down = true; Invalidate(); base.OnMouseDown(e); }
+        protected override void OnMouseUp(MouseEventArgs e) { _down = false; Invalidate(); base.OnMouseUp(e); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(Color.White);
+
+            float s = MenuStyle.DpiScale();
+            if (s < 1f) s = 1f;
+            RectangleF r = new RectangleF(0.5f, 0.5f, Width - 1f, Height - 1f);
+            Color fill = _down ? DownColor : (_hover ? HoverColor : FillColor);
+            using (GraphicsPath path = MenuStyle.RoundedPath(r, 7f * s))
+            {
+                using (SolidBrush br = new SolidBrush(fill))
+                    g.FillPath(br, path);
+                if (BorderColor != Color.Transparent && BorderColor != Color.Empty)
+                {
+                    using (Pen pen = new Pen(BorderColor, 1f))
+                        g.DrawPath(pen, path);
+                }
+            }
+
+            TextRenderer.DrawText(g, Text, Font, ClientRectangle, TextColor,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
+                TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+        }
+    }
+
     sealed class PopupForm : Form
     {
         public event EventHandler RefreshRequested;
         public event EventHandler ExitRequested;
 
-        const int BaseWidth = 344;
-        const int HeaderH = 46;
-        const int RowH = 58;
-        const int HintH = 26;
-        const int FooterH = 54;
-        const int PadX = 18;
+        const int BaseWidth = 352;
+        const int HeaderH = 58;
+        const int RowH = 66;
+        const int HintH = 28;
+        const int FooterH = 62;
+        const int PadX = 20;
 
         List<DeviceBattery> _devices = new List<DeviceBattery>();
         DateTime _lastScan = DateTime.MinValue;
         string _error;
 
-        readonly Button _refreshButton;
-        readonly Button _exitButton;
+        readonly RoundedButton _refreshButton;
+        readonly RoundedButton _exitButton;
         float _scale = 1f;
 
         public PopupForm()
@@ -3202,15 +3256,15 @@ namespace BatteryTray
             DoubleBuffered = true;
             KeyPreview = true;
             AutoScaleMode = AutoScaleMode.None;
-            Font = new Font("Microsoft YaHei UI", 9f);
+            Font = new Font("Microsoft YaHei UI", 9.5f);
 
-            _refreshButton = MakeButton("立即刷新");
+            _refreshButton = MakeButton("立即刷新", true);
             _refreshButton.Click += delegate
             {
                 if (RefreshRequested != null) RefreshRequested(this, EventArgs.Empty);
             };
 
-            _exitButton = MakeButton("退出");
+            _exitButton = MakeButton("退出", false);
             _exitButton.Click += delegate
             {
                 if (ExitRequested != null) ExitRequested(this, EventArgs.Empty);
@@ -3223,17 +3277,27 @@ namespace BatteryTray
             LayoutForm();
         }
 
-        Button MakeButton(string text)
+        RoundedButton MakeButton(string text, bool primary)
         {
-            Button b = new Button();
+            RoundedButton b = new RoundedButton();
             b.Text = text;
-            b.FlatStyle = FlatStyle.Flat;
-            b.FlatAppearance.BorderColor = Color.FromArgb(222, 222, 222);
-            b.BackColor = Color.White;
-            b.ForeColor = Color.FromArgb(45, 45, 45);
-            b.Font = new Font("Microsoft YaHei UI", 9f);
-            b.Cursor = Cursors.Hand;
-            b.UseVisualStyleBackColor = false;
+            b.Font = new Font("Microsoft YaHei UI", 9.5f);
+            if (primary)
+            {
+                b.FillColor = MenuStyle.AccentColor;
+                b.HoverColor = Color.FromArgb(21, 88, 214);
+                b.DownColor = Color.FromArgb(16, 72, 178);
+                b.BorderColor = Color.Transparent;
+                b.TextColor = Color.White;
+            }
+            else
+            {
+                b.FillColor = Color.White;
+                b.HoverColor = MenuStyle.HoverColor;
+                b.DownColor = Color.FromArgb(233, 236, 240);
+                b.BorderColor = MenuStyle.BorderColor;
+                b.TextColor = MenuStyle.TextColor;
+            }
             return b;
         }
 
@@ -3250,8 +3314,6 @@ namespace BatteryTray
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
-            _scale = DeviceDpi / 96f;
-            if (_scale <= 0) _scale = 1f;
             LayoutForm();
         }
 
@@ -3271,6 +3333,8 @@ namespace BatteryTray
 
         void LayoutForm()
         {
+            _scale = MenuStyle.DpiScale();
+            if (_scale <= 0) _scale = 1f;
             int rows = Math.Max(1, _devices.Count);
             bool hasHint = HasUnknown();
             int height = S(HeaderH) + rows * S(RowH) + (hasHint ? S(HintH) : 0) + S(FooterH);
@@ -3279,12 +3343,19 @@ namespace BatteryTray
             Height = height;
 
             int footerTop = height - S(FooterH);
-            _refreshButton.Bounds = new Rectangle(S(PadX), footerTop + S(12), S(92), S(30));
-            _exitButton.Bounds = new Rectangle(Width - S(PadX) - S(72), footerTop + S(12), S(72), S(30));
-            _refreshButton.Font = new Font("Microsoft YaHei UI", 9f);
-            _exitButton.Font = new Font("Microsoft YaHei UI", 9f);
+            int btnH = S(34);
+            int btnY = footerTop + (S(FooterH) - btnH) / 2;
+            _refreshButton.Bounds = new Rectangle(S(PadX), btnY, S(98), btnH);
+            _exitButton.Bounds = new Rectangle(Width - S(PadX) - S(78), btnY, S(78), btnH);
+            if (IsHandleCreated) MenuStyle.ApplyRoundedRegion(this);
 
             if (Visible) PositionNearTray();
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            if (IsHandleCreated) MenuStyle.ApplyRoundedRegion(this);
         }
 
         bool HasUnknown()
@@ -3352,35 +3423,37 @@ namespace BatteryTray
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
             g.Clear(Color.White);
+            float s = _scale;
+            if (s < 1f) s = 1f;
 
-            using (Font titleFont = new Font("Microsoft YaHei UI", 10.5f, FontStyle.Bold))
-            using (Font smallFont = new Font("Microsoft YaHei UI", 8.25f))
-            using (Font nameFont = new Font("Microsoft YaHei UI", 9.25f))
-            using (Font pctFont = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold))
-            using (SolidBrush dark = new SolidBrush(Color.FromArgb(30, 30, 30)))
-            using (SolidBrush mid = new SolidBrush(Color.FromArgb(120, 120, 120)))
-            using (SolidBrush faint = new SolidBrush(Color.FromArgb(160, 160, 160)))
+            using (Font titleFont = new Font("Microsoft YaHei UI", 11.5f, FontStyle.Bold))
+            using (Font smallFont = new Font("Microsoft YaHei UI", 8.5f))
+            using (Font nameFont = new Font("Microsoft YaHei UI", 9.75f))
+            using (Font pctFont = new Font("Microsoft YaHei UI", 9.75f, FontStyle.Bold))
+            using (SolidBrush dark = new SolidBrush(MenuStyle.TextColor))
+            using (SolidBrush mid = new SolidBrush(MenuStyle.MutedColor))
+            using (SolidBrush faint = new SolidBrush(Color.FromArgb(139, 147, 161)))
             {
-                g.DrawString("外设电量", titleFont, dark, S(PadX), S(14));
+                g.DrawString("外设电量", titleFont, dark, S(PadX), S(16));
 
                 string when = _lastScan == DateTime.MinValue
                     ? "正在读取…"
                     : "更新于 " + _lastScan.ToString("MM-dd HH:mm");
                 SizeF ws = g.MeasureString(when, smallFont);
-                g.DrawString(when, smallFont, faint, Width - S(PadX) - ws.Width, S(19));
+                g.DrawString(when, smallFont, mid, Width - S(PadX) - ws.Width, S(22));
 
                 if (_error != null)
                 {
-                    using (Font errFont = new Font("Microsoft YaHei UI", 9f))
+                    using (Font errFont = new Font("Microsoft YaHei UI", 9.25f))
                         g.DrawString("读取失败：" + _error, errFont, mid, S(PadX), S(HeaderH) + S(8));
                 }
                 else if (_devices.Count == 0)
                 {
-                    using (Font emptyFont = new Font("Microsoft YaHei UI", 9f))
+                    using (Font emptyFont = new Font("Microsoft YaHei UI", 9.25f))
                     {
-                        g.DrawString("未发现可显示的外设", emptyFont, mid, S(PadX), S(HeaderH) + S(8));
+                        g.DrawString("未发现可显示的外设", emptyFont, dark, S(PadX), S(HeaderH) + S(8));
                         g.DrawString("确认键盘/鼠标/耳机已连接后点「立即刷新」", smallFont, faint,
-                            S(PadX), S(HeaderH) + S(34));
+                            S(PadX), S(HeaderH) + S(36));
                     }
                 }
                 else
@@ -3396,18 +3469,38 @@ namespace BatteryTray
                         SizeF ps = g.MeasureString(pct, pctFont);
                         float pctLeft = Width - S(PadX) - ps.Width;
 
+                        Color barColor;
+                        if (d.Offline) barColor = Color.FromArgb(202, 206, 212);
+                        else if (charging) barColor = MenuStyle.AccentColor;
+                        else if (d.Percent.HasValue) barColor = BarColor(d.Percent.Value);
+                        else barColor = Color.FromArgb(205, 210, 216);
+
+                        Color pctColor;
+                        if (d.Offline) pctColor = Color.FromArgb(150, 156, 165);
+                        else if (d.Percent.HasValue) pctColor = barColor;
+                        else pctColor = Color.FromArgb(165, 171, 180);
+
+                        if (d.Percent.HasValue)
+                        {
+                            float dotR = 3f * s;
+                            float dotCx = pctLeft - 10f * s;
+                            float dotCy = y + 8f * s + ps.Height / 2f;
+                            using (SolidBrush db = new SolidBrush(pctColor))
+                                g.FillEllipse(db, dotCx - dotR, dotCy - dotR, dotR * 2f, dotR * 2f);
+                        }
+
                         string label = d.Name;
                         if (label.Length > 22) label = label.Substring(0, 21) + "…";
-                        g.DrawString(label, nameFont, d.Offline ? mid : dark, S(PadX), y + S(6));
+                        g.DrawString(label, nameFont, d.Offline ? mid : dark, S(PadX), y + S(8));
 
                         if (!string.IsNullOrEmpty(d.Detail))
                         {
                             SizeF ns = g.MeasureString(label, nameFont);
                             float dx = S(PadX) + ns.Width + S(8);
-                            float dw = pctLeft - dx - S(10);
+                            float dw = pctLeft - dx - S(18);
                             if (dw > S(36))
                             {
-                                RectangleF dr = new RectangleF(dx, y + S(10), dw, S(18));
+                                RectangleF dr = new RectangleF(dx, y + S(12), dw, S(18));
                                 using (StringFormat sf = new StringFormat(StringFormatFlags.NoWrap))
                                 {
                                     sf.Trimming = StringTrimming.EllipsisCharacter;
@@ -3416,29 +3509,18 @@ namespace BatteryTray
                             }
                         }
 
-                        Color barColor;
-                        if (d.Offline) barColor = Color.FromArgb(202, 202, 202);
-                        else if (charging) barColor = Color.FromArgb(0, 120, 215);
-                        else if (d.Percent.HasValue) barColor = BarColor(d.Percent.Value);
-                        else barColor = Color.FromArgb(205, 205, 205);
-
-                        Color pctColor;
-                        if (d.Offline) pctColor = Color.FromArgb(150, 150, 150);
-                        else if (d.Percent.HasValue) pctColor = barColor;
-                        else pctColor = Color.FromArgb(165, 165, 165);
-
                         using (SolidBrush pb = new SolidBrush(pctColor))
-                            g.DrawString(pct, pctFont, pb, pctLeft, y + S(7));
+                            g.DrawString(pct, pctFont, pb, pctLeft, y + S(8));
 
-                        Rectangle bar = new Rectangle(S(PadX), y + S(32), Width - S(PadX) * 2, S(8));
+                        Rectangle bar = new Rectangle(S(PadX), y + S(44), Width - S(PadX) * 2, S(8));
                         using (GraphicsPath bgPath = Rounded(bar, S(4)))
-                        using (SolidBrush bgBrush = new SolidBrush(Color.FromArgb(240, 240, 240)))
+                        using (SolidBrush bgBrush = new SolidBrush(Color.FromArgb(234, 236, 239)))
                             g.FillPath(bgBrush, bgPath);
 
                         if (d.Percent.HasValue)
                         {
                             int fillW = (int)(bar.Width * Math.Max(3, d.Percent.Value) / 100.0);
-                            Rectangle fill = new Rectangle(bar.X, bar.Y, Math.Max(fillW, S(6)), bar.Height);
+                            Rectangle fill = new Rectangle(bar.X, bar.Y, Math.Max(fillW, S(8)), bar.Height);
                             using (GraphicsPath fgPath = Rounded(fill, S(4)))
                             using (SolidBrush fgBrush = new SolidBrush(barColor))
                                 g.FillPath(fgBrush, fgPath);
@@ -3447,7 +3529,7 @@ namespace BatteryTray
 
                     if (HasUnknown())
                     {
-                        int hintY = S(HeaderH) + _devices.Count * S(RowH) + S(4);
+                        int hintY = S(HeaderH) + _devices.Count * S(RowH) + S(2);
                         RectangleF hr = new RectangleF(S(PadX), hintY, Width - S(PadX) * 2, S(18));
                         using (StringFormat sf = new StringFormat(StringFormatFlags.NoWrap))
                         {
@@ -3459,8 +3541,13 @@ namespace BatteryTray
                 }
 
                 int footerTop = Height - S(FooterH);
-                using (Pen line = new Pen(Color.FromArgb(238, 238, 238)))
-                    g.DrawLine(line, 0, footerTop, Width, footerTop);
+                using (Pen line = new Pen(MenuStyle.SeparatorColor, 1f))
+                    g.DrawLine(line, S(PadX), footerTop, Width - S(PadX), footerTop);
+
+                RectangleF border = new RectangleF(0.5f, 0.5f, Width - 1f, Height - 1f);
+                using (GraphicsPath bp = MenuStyle.RoundedPath(border, 10.5f * s))
+                using (Pen pen = new Pen(MenuStyle.BorderColor, 1f))
+                    g.DrawPath(pen, bp);
             }
         }
 
