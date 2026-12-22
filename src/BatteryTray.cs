@@ -1,0 +1,3116 @@
+﻿// BatteryTray - 任务栏外设电量监视器
+// 编译: build.ps1 (使用系统自带 .NET Framework 的 csc.exe)
+// 目标框架: .NET Framework 4.x (C# 5 语法，兼容 Framework 自带的 csc)
+
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Drawing.Text;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
+
+namespace BatteryTray
+{
+    static class Program
+    {
+        [STAThread]
+        static void Main(string[] args)
+        {
+            if (args.Length > 0 && string.Equals(args[0], "--dump", StringComparison.OrdinalIgnoreCase))
+            {
+                string target = Path.Combine(Settings.DataDir, "dump.txt");
+                File.WriteAllLines(target, BatteryReader.Dump().ToArray(), Encoding.UTF8);
+                return;
+            }
+
+            bool createdNew;
+            using (Mutex mutex = new Mutex(true, @"Local\BatteryTray.SingleInstance", out createdNew))
+            {
+                if (!createdNew)
+                {
+                    return; // 已经有一个实例在跑
+                }
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                bool openPanel = false;
+                foreach (string a in args)
+                    if (string.Equals(a, "--show", StringComparison.OrdinalIgnoreCase)) openPanel = true;
+                Application.Run(new TrayContext(openPanel));
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 数据模型
+    // ------------------------------------------------------------------
+
+    sealed class DeviceBattery
+    {
+        public string Name = "";
+        public string Kind = "其他";      // 键盘 / 鼠标 / 耳机 / 其他
+        public string Detail = "";        // VID/PID 或 蓝牙地址，用于区分同名设备
+        public int? Percent;              // null = 该设备不上报电量
+        public bool ReportsPower;         // 是否上报电量
+        public bool Offline;              // 当前未连接，显示的是上次读到的电量
+        public bool? Charging;            // 仅部分厂商协议能读到
+    }
+
+    sealed class Settings
+    {
+        public int IntervalHours = 6;
+        public bool TaskbarWidget = true;
+
+        public static string DataDir
+        {
+            get
+            {
+                string dir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                    "BatteryTray");
+                if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                return dir;
+            }
+        }
+
+        public static string SettingsFile
+        {
+            get { return Path.Combine(DataDir, "settings.ini"); }
+        }
+
+        public static string LogFile
+        {
+            get { return Path.Combine(DataDir, "battery.log"); }
+        }
+
+        public static Settings Load()
+        {
+            Settings s = new Settings();
+            try
+            {
+                if (File.Exists(SettingsFile))
+                {
+                    foreach (string raw in File.ReadAllLines(SettingsFile))
+                    {
+                        string line = raw.Trim();
+                        if (line.Length == 0 || line.StartsWith("#")) continue;
+                        int eq = line.IndexOf('=');
+                        if (eq <= 0) continue;
+                        string key = line.Substring(0, eq).Trim();
+                        string val = line.Substring(eq + 1).Trim();
+                        if (string.Equals(key, "IntervalHours", StringComparison.OrdinalIgnoreCase))
+                        {
+                            int h;
+                            if (int.TryParse(val, out h) && h >= 1 && h <= 168) s.IntervalHours = h;
+                        }
+                        else if (string.Equals(key, "TaskbarWidget", StringComparison.OrdinalIgnoreCase))
+                        {
+                            s.TaskbarWidget = !(val == "0" || string.Equals(val, "false", StringComparison.OrdinalIgnoreCase));
+                        }
+                    }
+                }
+            }
+            catch { }
+            return s;
+        }
+
+        public void Save()
+        {
+            try
+            {
+                File.WriteAllText(SettingsFile,
+                    "# BatteryTray 配置\r\nIntervalHours=" + IntervalHours +
+                    "\r\nTaskbarWidget=" + (TaskbarWidget ? "1" : "0") + "\r\n",
+                    Encoding.UTF8);
+            }
+            catch { }
+        }
+    }
+
+    // 记录每台外设最后一次读到的电量，用来在设备暂时断开/休眠时灰显「上次 xx%」
+    sealed class DeviceCache
+    {
+        sealed class Entry
+        {
+            public string Key, Name, Kind;
+            public int Percent;
+            public DateTime LastSeen;
+        }
+
+        const int KeepDays = 7;
+        readonly Dictionary<string, Entry> _map = new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase);
+
+        static string FilePath
+        {
+            get { return Path.Combine(Settings.DataDir, "state.tsv"); }
+        }
+
+        public static DeviceCache Load()
+        {
+            DeviceCache c = new DeviceCache();
+            try
+            {
+                if (!File.Exists(FilePath)) return c;
+                foreach (string raw in File.ReadAllLines(FilePath, Encoding.UTF8))
+                {
+                    string[] p = raw.Split('\t');
+                    if (p.Length < 5) continue;
+                    Entry e = new Entry();
+                    e.Key = p[0];
+                    e.Name = p[1];
+                    e.Kind = p[2];
+                    int pct;
+                    long sec;
+                    if (!int.TryParse(p[3], out pct)) continue;
+                    if (!long.TryParse(p[4], out sec)) continue;
+                    if (pct < 1 || pct > 100) continue;
+                    e.Percent = pct;
+                    e.LastSeen = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(sec).ToLocalTime();
+                    c._map[e.Key] = e;
+                }
+            }
+            catch { }
+            return c;
+        }
+
+        public void Save()
+        {
+            try
+            {
+                StringBuilder sb = new StringBuilder();
+                foreach (Entry e in _map.Values)
+                {
+                    sb.Append(e.Key.Replace('\t', ' ')).Append('\t')
+                      .Append(e.Name.Replace('\t', ' ')).Append('\t')
+                      .Append(e.Kind.Replace('\t', ' ')).Append('\t')
+                      .Append(e.Percent).Append('\t')
+                      .Append((long)e.LastSeen.ToUniversalTime().Subtract(new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds)
+                      .Append("\r\n");
+                }
+                File.WriteAllText(FilePath, sb.ToString(), Encoding.UTF8);
+            }
+            catch { }
+        }
+
+        public void Update(List<DeviceBattery> live, DateTime now)
+        {
+            foreach (DeviceBattery d in live)
+            {
+                if (d.Offline || !d.Percent.HasValue || string.IsNullOrEmpty(d.Detail)) continue;
+                Entry e;
+                if (!_map.TryGetValue(d.Detail, out e))
+                {
+                    e = new Entry();
+                    e.Key = d.Detail;
+                    _map[d.Detail] = e;
+                }
+                e.Name = d.Name;
+                e.Kind = d.Kind;
+                e.Percent = d.Percent.Value;
+                e.LastSeen = now;
+            }
+            List<string> expired = new List<string>();
+            foreach (Entry e in _map.Values)
+                if ((now - e.LastSeen).TotalDays > KeepDays) expired.Add(e.Key);
+            foreach (string k in expired) _map.Remove(k);
+        }
+
+        public List<DeviceBattery> Offline(List<DeviceBattery> live, DateTime now)
+        {
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (DeviceBattery d in live)
+                if (!string.IsNullOrEmpty(d.Detail)) seen.Add(d.Detail);
+
+            List<Entry> list = new List<Entry>();
+            foreach (Entry e in _map.Values)
+            {
+                if (seen.Contains(e.Key)) continue;
+                if ((now - e.LastSeen).TotalDays > KeepDays) continue;
+                list.Add(e);
+            }
+            list.Sort(delegate(Entry a, Entry b) { return b.LastSeen.CompareTo(a.LastSeen); });
+
+            List<DeviceBattery> result = new List<DeviceBattery>();
+            foreach (Entry e in list)
+            {
+                DeviceBattery d = new DeviceBattery();
+                d.Name = e.Name;
+                d.Kind = e.Kind;
+                d.Percent = e.Percent;
+                d.Offline = true;
+                d.ReportsPower = true;
+                d.Detail = "离线 · " + e.LastSeen.ToString("MM-dd HH:mm");
+                result.Add(d);
+            }
+            return result;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // SetupAPI / Win32
+    // ------------------------------------------------------------------
+
+    static class Native
+    {
+        public const uint DIGCF_PRESENT = 0x00000002;
+        public const uint DIGCF_ALLCLASSES = 0x00000004;
+
+        public const uint SPDRP_DEVICEDESC = 0x00000000;
+        public const uint SPDRP_CLASS = 0x00000009;
+        public const uint SPDRP_FRIENDLYNAME = 0x0000000C;
+
+        // DEVPKEY_Bluetooth_Battery  {104EA319-6EE2-4701-BD47-8DDBF425BBE5}, 2
+        public static Guid BluetoothBatteryFmtId = new Guid("104EA319-6EE2-4701-BD47-8DDBF425BBE5");
+        public const uint BluetoothBatteryPid = 2;
+
+        // DEVPKEY_Device_ContainerId {8C7ED206-3F8A-4827-B3AB-AE9E1FAEFC6C}, 2
+        public static Guid ContainerIdFmtId = new Guid("8C7ED206-3F8A-4827-B3AB-AE9E1FAEFC6C");
+        public const uint ContainerIdPid = 2;
+
+        // DEVPKEY_Device_BusReportedDeviceDesc {540B947E-8B40-45BC-A8A2-6A0B894CBDA2}, 4
+        // USB 复合设备（接收器）的型号字符串，例如 "M8SE 2.4G"
+        public static Guid BusReportedDescFmtId = new Guid("540B947E-8B40-45BC-A8A2-6A0B894CBDA2");
+        public const uint BusReportedDescPid = 4;
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SP_DEVINFO_DATA
+        {
+            public uint cbSize;
+            public Guid ClassGuid;
+            public uint DevInst;
+            public IntPtr Reserved;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct DEVPROPKEY
+        {
+            public Guid fmtid;
+            public uint pid;
+        }
+
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern IntPtr SetupDiGetClassDevs(IntPtr classGuid, IntPtr enumerator, IntPtr hwndParent, uint flags);
+
+        [DllImport("setupapi.dll", SetLastError = true)]
+        public static extern bool SetupDiEnumDeviceInfo(IntPtr deviceInfoSet, uint memberIndex, ref SP_DEVINFO_DATA deviceInfoData);
+
+        [DllImport("setupapi.dll", SetLastError = true)]
+        public static extern bool SetupDiDestroyDeviceInfoList(IntPtr deviceInfoSet);
+
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern bool SetupDiGetDeviceInstanceId(IntPtr deviceInfoSet, ref SP_DEVINFO_DATA deviceInfoData, StringBuilder deviceInstanceId, uint deviceInstanceIdSize, out uint requiredSize);
+
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern bool SetupDiGetDeviceRegistryProperty(IntPtr deviceInfoSet, ref SP_DEVINFO_DATA deviceInfoData, uint property, out uint propertyRegDataType, byte[] propertyBuffer, uint propertyBufferSize, out uint requiredSize);
+
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern bool SetupDiGetDeviceProperty(IntPtr deviceInfoSet, ref SP_DEVINFO_DATA deviceInfoData, ref DEVPROPKEY propertyKey, out uint propertyType, byte[] propertyBuffer, uint propertyBufferSize, out uint requiredSize, uint flags);
+
+        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+        public static extern uint CM_Locate_DevNodeW(out uint devInst, string deviceId, uint flags);
+
+        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+        public static extern uint CM_Get_DevNode_PropertyW(uint devInst, ref DEVPROPKEY propertyKey,
+            out uint propertyType, byte[] propertyBuffer, ref uint propertyBufferSize, uint flags);
+
+        [DllImport("psapi.dll")]
+        public static extern bool EmptyWorkingSet(IntPtr hProcess);
+
+        [DllImport("user32.dll")]
+        public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr WindowFromPoint(POINT p);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetAncestor(IntPtr hWnd, uint flags);
+
+        [DllImport("user32.dll")]
+        public static extern bool GetCursorPos(out POINT p);
+
+        [DllImport("user32.dll")]
+        public static extern short GetAsyncKeyState(int vKey);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct POINT
+        {
+            public int X;
+            public int Y;
+        }
+
+        [DllImport("user32.dll")]
+        public static extern bool DestroyIcon(IntPtr hIcon);
+
+        public static string GetInstanceId(IntPtr set, ref SP_DEVINFO_DATA did)
+        {
+            StringBuilder sb = new StringBuilder(512);
+            uint required;
+            if (SetupDiGetDeviceInstanceId(set, ref did, sb, (uint)sb.Capacity, out required))
+                return sb.ToString();
+            return null;
+        }
+
+        public static string GetRegString(IntPtr set, ref SP_DEVINFO_DATA did, uint prop)
+        {
+            byte[] buf = new byte[1024];
+            uint type, required;
+            if (!SetupDiGetDeviceRegistryProperty(set, ref did, prop, out type, buf, (uint)buf.Length, out required))
+                return null;
+            if (required < 2) return null;
+            int len = (int)Math.Min(required, (uint)buf.Length);
+            return Encoding.Unicode.GetString(buf, 0, len).TrimEnd('\0');
+        }
+
+        public static string GetStringProp(IntPtr set, ref SP_DEVINFO_DATA did, Guid fmtid, uint pid)
+        {
+            DEVPROPKEY key = new DEVPROPKEY();
+            key.fmtid = fmtid;
+            key.pid = pid;
+            byte[] buf = new byte[1024];
+            uint type, required;
+            if (!SetupDiGetDeviceProperty(set, ref did, ref key, out type, buf, (uint)buf.Length, out required, 0))
+                return null;
+            if (type != 0x00000012 || required < 2) return null; // DEVPROP_TYPE_STRING
+            int len = (int)Math.Min(required, (uint)buf.Length);
+            return Encoding.Unicode.GetString(buf, 0, len).TrimEnd('\0');
+        }
+
+        public static Guid? GetGuidProp(IntPtr set, ref SP_DEVINFO_DATA did, Guid fmtid, uint pid)
+        {
+            DEVPROPKEY key = new DEVPROPKEY();
+            key.fmtid = fmtid;
+            key.pid = pid;
+            byte[] buf = new byte[64];
+            uint type, required;
+            if (!SetupDiGetDeviceProperty(set, ref did, ref key, out type, buf, (uint)buf.Length, out required, 0))
+                return null;
+            if (type != 0x0000000D || required < 16) return null; // DEVPROP_TYPE_GUID
+            byte[] g = new byte[16];
+            Array.Copy(buf, g, 16);
+            return new Guid(g);
+        }
+
+        // 轻量读取单个设备节点的蓝牙电量属性，不枚举设备也不触发 GATT 通信
+        public static int? ReadBluetoothBattery(string instanceId)
+        {
+            try
+            {
+                uint devInst;
+                if (CM_Locate_DevNodeW(out devInst, instanceId, 0) != 0) return null;
+                DEVPROPKEY key = new DEVPROPKEY();
+                key.fmtid = BluetoothBatteryFmtId;
+                key.pid = BluetoothBatteryPid;
+                byte[] buf = new byte[16];
+                uint type;
+                uint size = (uint)buf.Length;
+                if (CM_Get_DevNode_PropertyW(devInst, ref key, out type, buf, ref size, 0) != 0) return null;
+                switch (type)
+                {
+                    case 0x02: return (int)(sbyte)buf[0];
+                    case 0x03: return (int)buf[0];
+                    case 0x04: return (int)BitConverter.ToInt16(buf, 0);
+                    case 0x05: return (int)BitConverter.ToUInt16(buf, 0);
+                    case 0x06: return BitConverter.ToInt32(buf, 0);
+                    case 0x07: return (int)BitConverter.ToUInt32(buf, 0);
+                    case 0x12:
+                        {
+                            string s = Encoding.Unicode.GetString(buf, 0, (int)Math.Min(size, (uint)buf.Length)).TrimEnd('\0');
+                            int v;
+                            if (int.TryParse(s, out v)) return v;
+                            return null;
+                        }
+                    default: return null;
+                }
+            }
+            catch { return null; }
+        }
+
+        public static int? GetIntProp(IntPtr set, ref SP_DEVINFO_DATA did, Guid fmtid, uint pid)
+        {
+            DEVPROPKEY key = new DEVPROPKEY();
+            key.fmtid = fmtid;
+            key.pid = pid;
+            byte[] buf = new byte[128];
+            uint type, required;
+            if (!SetupDiGetDeviceProperty(set, ref did, ref key, out type, buf, (uint)buf.Length, out required, 0))
+                return null;
+            switch (type)
+            {
+                case 0x02: return (int)(sbyte)buf[0];              // SBYTE
+                case 0x03: return (int)buf[0];                     // BYTE
+                case 0x04: return (int)BitConverter.ToInt16(buf, 0);  // INT16
+                case 0x05: return (int)BitConverter.ToUInt16(buf, 0); // UINT16
+                case 0x06: return BitConverter.ToInt32(buf, 0);    // INT32
+                case 0x07: return (int)BitConverter.ToUInt32(buf, 0); // UINT32
+                case 0x12:                                          // STRING
+                    {
+                        string s = Encoding.Unicode.GetString(buf, 0, (int)Math.Min(required, (uint)buf.Length)).TrimEnd('\0');
+                        int v;
+                        if (int.TryParse(s, out v)) return v;
+                        return null;
+                    }
+                default: return null;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 2.4G 接收器厂商电量协议（富芮坤/Freqchip 方案，VID_A8A5:2255）
+    // 控制集合 FF01:0010，Report ID 0 + 64 字节查询 55 30 A5 0B 2E 01 01 01，
+    // 应答 AA 30 A5 0B 0A 01 01 01 <电量> <充电标志>。只读，不写任何配置。
+    // 参考: WXH666-bit/DeskPerch docs/LANGTU-M8.md, late-autumn-gif/mousedock
+    // ------------------------------------------------------------------
+
+    static class HidBattery
+    {
+        public sealed class Result
+        {
+            public string Container;
+            public int Percent;
+            public bool? Charging;
+        }
+
+        const uint GENERIC_READ = 0x80000000, GENERIC_WRITE = 0x40000000;
+        const uint FILE_SHARE_READ = 1, FILE_SHARE_WRITE = 2, OPEN_EXISTING = 3;
+        const uint FILE_FLAG_OVERLAPPED = 0x40000000;
+        const uint DIGCF_PRESENT = 0x2, DIGCF_DEVICEINTERFACE = 0x10;
+        const int ERROR_IO_PENDING = 997;
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct SP_DEVICE_INTERFACE_DATA
+        {
+            public uint cbSize;
+            public Guid InterfaceClassGuid;
+            public uint Flags;
+            public IntPtr Reserved;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct OVERLAPPED
+        {
+            public IntPtr Internal;
+            public IntPtr InternalHigh;
+            public uint Offset;
+            public uint OffsetHigh;
+            public IntPtr hEvent;
+        }
+
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern IntPtr SetupDiGetClassDevs(ref Guid g, IntPtr e, IntPtr p, uint f);
+        [DllImport("setupapi.dll", SetLastError = true)]
+        static extern bool SetupDiEnumDeviceInterfaces(IntPtr s, IntPtr d, ref Guid g, uint i, ref SP_DEVICE_INTERFACE_DATA did);
+        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool SetupDiGetDeviceInterfaceDetail(IntPtr s, ref SP_DEVICE_INTERFACE_DATA did, IntPtr detail, uint size, out uint req, IntPtr devInfo);
+        [DllImport("setupapi.dll", SetLastError = true)]
+        static extern bool SetupDiDestroyDeviceInfoList(IntPtr s);
+        [DllImport("hid.dll")]
+        static extern void HidD_GetHidGuid(out Guid g);
+        [DllImport("hid.dll", SetLastError = true)]
+        static extern bool HidD_GetPreparsedData(SafeFileHandle h, out IntPtr data);
+        [DllImport("hid.dll")]
+        static extern bool HidD_FreePreparsedData(IntPtr d);
+        [DllImport("hid.dll")]
+        static extern int HidP_GetCaps(IntPtr d, IntPtr caps);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern SafeFileHandle CreateFileW(string n, uint a, uint sh, IntPtr sec, uint disp, uint fl, IntPtr t);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool WriteFile(SafeFileHandle h, byte[] b, uint n, out uint w, ref OVERLAPPED ov);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool ReadFile(SafeFileHandle h, byte[] b, uint n, out uint r, ref OVERLAPPED ov);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool GetOverlappedResult(SafeFileHandle h, ref OVERLAPPED ov, out uint t, bool wait);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool CancelIoEx(SafeFileHandle h, ref OVERLAPPED ov);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern IntPtr CreateEventW(IntPtr sa, bool manual, bool init, string name);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern uint WaitForSingleObject(IntPtr h, uint ms);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool ResetEvent(IntPtr h);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool CloseHandle(IntPtr h);
+
+        public static List<Result> QueryAll()
+        {
+            List<Result> results = new List<Result>();
+            Guid hidGuid;
+            HidD_GetHidGuid(out hidGuid);
+            IntPtr set = SetupDiGetClassDevs(ref hidGuid, IntPtr.Zero, IntPtr.Zero, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+            if (set == IntPtr.Zero || set == new IntPtr(-1)) return results;
+
+            try
+            {
+                SP_DEVICE_INTERFACE_DATA did = new SP_DEVICE_INTERFACE_DATA();
+                did.cbSize = (uint)Marshal.SizeOf(typeof(SP_DEVICE_INTERFACE_DATA));
+                uint idx = 0;
+                while (SetupDiEnumDeviceInterfaces(set, IntPtr.Zero, ref hidGuid, idx++, ref did))
+                {
+                    uint req;
+                    SetupDiGetDeviceInterfaceDetail(set, ref did, IntPtr.Zero, 0, out req, IntPtr.Zero);
+                    if (req == 0) continue;
+
+                    IntPtr buf = Marshal.AllocHGlobal((int)req);
+                    IntPtr diPtr = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(Native.SP_DEVINFO_DATA)));
+                    try
+                    {
+                        Marshal.WriteInt32(buf, IntPtr.Size == 8 ? 8 : 6);
+                        Marshal.WriteInt32(diPtr, Marshal.SizeOf(typeof(Native.SP_DEVINFO_DATA)));
+                        uint req2;
+                        if (!SetupDiGetDeviceInterfaceDetail(set, ref did, buf, req, out req2, diPtr)) continue;
+
+                        string path = Marshal.PtrToStringUni(new IntPtr(buf.ToInt64() + 4));
+                        if (string.IsNullOrEmpty(path)) continue;
+                        // 只处理已知协议的富芮坤/Freqchip 2.4G 接收器
+                        if (path.IndexOf("vid_a8a5", StringComparison.OrdinalIgnoreCase) < 0 ||
+                            path.IndexOf("pid_2255", StringComparison.OrdinalIgnoreCase) < 0) continue;
+
+                        Native.SP_DEVINFO_DATA di = (Native.SP_DEVINFO_DATA)Marshal.PtrToStructure(diPtr, typeof(Native.SP_DEVINFO_DATA));
+                        Guid? container = Native.GetGuidProp(set, ref di, Native.ContainerIdFmtId, Native.ContainerIdPid);
+
+                        Result r = QueryOne(path,
+                            container.HasValue && container.Value != Guid.Empty ? container.Value.ToString() : null);
+                        if (r != null) results.Add(r);
+                    }
+                    finally
+                    {
+                        Marshal.FreeHGlobal(buf);
+                        Marshal.FreeHGlobal(diPtr);
+                    }
+                }
+            }
+            finally
+            {
+                SetupDiDestroyDeviceInfoList(set);
+            }
+            return results;
+        }
+
+        static Result QueryOne(string path, string container)
+        {
+            using (SafeFileHandle h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, IntPtr.Zero))
+            {
+                if (h.IsInvalid) return null;
+
+                ushort usagePage, usage, inLen, outLen;
+                IntPtr pp;
+                if (!HidD_GetPreparsedData(h, out pp)) return null;
+                try
+                {
+                    IntPtr caps = Marshal.AllocHGlobal(256);
+                    try
+                    {
+                        if (HidP_GetCaps(pp, caps) != 0x00110000) return null; // HIDP_STATUS_SUCCESS
+                        usage = (ushort)Marshal.ReadInt16(caps, 0);
+                        usagePage = (ushort)Marshal.ReadInt16(caps, 2);
+                        inLen = (ushort)Marshal.ReadInt16(caps, 4);
+                        outLen = (ushort)Marshal.ReadInt16(caps, 6);
+                    }
+                    finally { Marshal.FreeHGlobal(caps); }
+                }
+                finally { HidD_FreePreparsedData(pp); }
+
+                if (usagePage != 0xFF01 || usage != 0x0010 || inLen < 65 || outLen < 65) return null;
+
+                IntPtr ev = CreateEventW(IntPtr.Zero, true, false, null);
+                try
+                {
+                    // 两种社区公开的查询帧都试：先本机已验证的 8 字节版，再 6 字节版
+                    byte[][] variants = new byte[][]
+                    {
+                        new byte[] { 0x55, 0x30, 0xA5, 0x0B, 0x2E, 0x01, 0x01, 0x01 },
+                        new byte[] { 0x55, 0x30, 0xA5, 0x2E, 0x2E }
+                    };
+
+                    // 每次尝试 1.2 秒窗口：鼠标休眠时首帧可能只负责唤醒，下一帧才会应答电量
+                    foreach (byte[] cmd in variants)
+                    {
+                        byte[] q = new byte[outLen];
+                        q[0] = 0x00; // Report ID
+                        Array.Copy(cmd, 0, q, 1, cmd.Length);
+                        for (int attempt = 0; attempt < 2; attempt++)
+                        {
+                            if (!WriteReport(h, ev, q)) return null;
+
+                            DateTime deadline = DateTime.UtcNow.AddMilliseconds(1200);
+                            while (DateTime.UtcNow < deadline)
+                            {
+                                int remain = (int)(deadline - DateTime.UtcNow).TotalMilliseconds;
+                                if (remain < 30) break;
+                                // 只在整段窗口用尽后才取消；中途频繁 CancelIoEx 会让后续读取收不到应答
+                                byte[] r = ReadReport(h, ev, inLen, remain);
+                                if (r == null) break;
+                                if (r.Length < 11) continue;
+                                // Report ID 0 + 帧头 AA + 命令回显 30；AA FA / AA ED 等通知帧忽略
+                                if (r[0] != 0x00 || r[1] != 0xAA || r[2] != 0x30) continue;
+                                int pct = r[9];   // 去 ID 后 byte[8]
+                                if (pct < 1 || pct > 100) continue; // 0 = 鼠标休眠 / 关机 / 超出范围
+                                Result res = new Result();
+                                res.Container = container;
+                                res.Percent = pct;
+                                res.Charging = r[10] != 0;          // 去 ID 后 byte[9]
+                                return res;
+                            }
+                        }
+                    }
+                }
+                finally
+                {
+                    CloseHandle(ev);
+                }
+                return null;
+            }
+        }
+
+        static bool WriteReport(SafeFileHandle h, IntPtr ev, byte[] data)
+        {
+            OVERLAPPED ov = new OVERLAPPED();
+            ov.hEvent = ev;
+            ResetEvent(ev);
+            uint written;
+            bool ok = WriteFile(h, data, (uint)data.Length, out written, ref ov);
+            if (!ok)
+            {
+                if (Marshal.GetLastWin32Error() != ERROR_IO_PENDING) return false;
+                if (WaitForSingleObject(ev, 1000) != 0)
+                {
+                    OVERLAPPED c = ov;
+                    CancelIoEx(h, ref c);
+                    WaitForSingleObject(ev, 200); // 等取消真正完成，重叠结构才能出栈
+                    return false;
+                }
+                ok = GetOverlappedResult(h, ref ov, out written, false);
+            }
+            return ok;
+        }
+
+        static byte[] ReadReport(SafeFileHandle h, IntPtr ev, int len, int timeoutMs)
+        {
+            byte[] buf = new byte[len];
+            OVERLAPPED ov = new OVERLAPPED();
+            ov.hEvent = ev;
+            ResetEvent(ev);
+            uint read;
+            bool ok = ReadFile(h, buf, (uint)len, out read, ref ov);
+            if (!ok && Marshal.GetLastWin32Error() != ERROR_IO_PENDING) return null;
+            if (!ok)
+            {
+                if (WaitForSingleObject(ev, (uint)timeoutMs) != 0)
+                {
+                    OVERLAPPED c = ov;
+                    CancelIoEx(h, ref c);
+                    WaitForSingleObject(ev, 200); // 等取消完成，避免内核继续写已出栈的 OVERLAPPED
+                    return null;
+                }
+                if (!GetOverlappedResult(h, ref ov, out read, false)) return null;
+            }
+            if (read == 0) return null;
+            byte[] res = new byte[read];
+            Array.Copy(buf, res, read);
+            return res;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 电量扫描
+    // ------------------------------------------------------------------
+
+    static class BatteryReader
+    {
+        sealed class Group
+        {
+            public string Key;
+            public string Mac;
+            public string Container;
+            public bool? Charging;
+            public readonly List<string> Classes = new List<string>();
+            public readonly List<string> Names = new List<string>();
+            public int? Battery;
+            public string Instance;
+        }
+
+        static readonly object _sigLock = new object();
+        static string[] _batteryTargets = new string[0];
+        static string _lastBatterySignature = "";
+
+        public static string LastBatterySignature
+        {
+            get { lock (_sigLock) return _lastBatterySignature; }
+        }
+
+        // 每 15 秒左右只读这些节点的 DEVPKEY_Bluetooth_Battery，发现变化再触发完整扫描
+        public static string ReadBatterySignature()
+        {
+            string[] targets;
+            lock (_sigLock) targets = _batteryTargets;
+            List<string> parts = new List<string>();
+            foreach (string inst in targets)
+            {
+                int? v = Native.ReadBluetoothBattery(inst);
+                parts.Add(inst + "=" + (v.HasValue ? v.Value.ToString() : "-"));
+            }
+            parts.Sort(StringComparer.OrdinalIgnoreCase);
+            return string.Join("|", parts.ToArray());
+        }
+
+        static string BuildSignature(Dictionary<string, int> map)
+        {
+            List<string> parts = new List<string>();
+            foreach (KeyValuePair<string, int> kv in map)
+                parts.Add(kv.Key + "=" + kv.Value);
+            parts.Sort(StringComparer.OrdinalIgnoreCase);
+            return string.Join("|", parts.ToArray());
+        }
+
+        public static List<DeviceBattery> Scan()
+        {
+            Dictionary<string, Group> groups = new Dictionary<string, Group>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, int> batteryNodes = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+            IntPtr set = Native.SetupDiGetClassDevs(IntPtr.Zero, IntPtr.Zero, IntPtr.Zero,
+                Native.DIGCF_PRESENT | Native.DIGCF_ALLCLASSES);
+            if (set == IntPtr.Zero || set == new IntPtr(-1))
+                throw new InvalidOperationException("无法枚举设备 (SetupDiGetClassDevs 失败)");
+
+            try
+            {
+                Native.SP_DEVINFO_DATA did = new Native.SP_DEVINFO_DATA();
+                did.cbSize = (uint)Marshal.SizeOf(typeof(Native.SP_DEVINFO_DATA));
+
+                for (uint i = 0; Native.SetupDiEnumDeviceInfo(set, i, ref did); i++)
+                {
+                    string inst = Native.GetInstanceId(set, ref did);
+                    if (string.IsNullOrEmpty(inst)) continue;
+                    if (!IsCandidate(inst)) continue;
+
+                    string cls = Native.GetRegString(set, ref did, Native.SPDRP_CLASS);
+                    string friendly = Native.GetRegString(set, ref did, Native.SPDRP_FRIENDLYNAME);
+                    if (string.IsNullOrEmpty(friendly))
+                        friendly = Native.GetRegString(set, ref did, Native.SPDRP_DEVICEDESC);
+                    string busDesc = Native.GetStringProp(set, ref did,
+                        Native.BusReportedDescFmtId, Native.BusReportedDescPid);
+
+                    int? battery = Native.GetIntProp(set, ref did,
+                        Native.BluetoothBatteryFmtId, Native.BluetoothBatteryPid);
+                    if (battery.HasValue && battery.Value > 0 && battery.Value <= 100)
+                        batteryNodes[inst] = battery.Value;
+                    if (battery.HasValue && (battery.Value <= 0 || battery.Value > 100))
+                        battery = null; // 0 / 越界视为「未上报」
+
+                    Guid? container = Native.GetGuidProp(set, ref did,
+                        Native.ContainerIdFmtId, Native.ContainerIdPid);
+
+                    // 同一个物理外设在系统里会挂多个设备节点（蓝牙主节点 + HID + 音频服务…），
+                    // 优先用蓝牙地址归并，其次用容器 ID。
+                    string mac;
+                    string key;
+                    if (TryExtractMac(inst, out mac))
+                        key = "MAC:" + mac;
+                    else if (container.HasValue && container.Value != Guid.Empty)
+                        key = container.Value.ToString();
+                    else
+                        key = inst;
+
+                    Group g;
+                    if (!groups.TryGetValue(key, out g))
+                    {
+                        g = new Group();
+                        g.Key = key;
+                        g.Mac = mac;
+                        groups[key] = g;
+                    }
+                    if (!string.IsNullOrEmpty(cls) && !g.Classes.Contains(cls)) g.Classes.Add(cls);
+                    // 只有「设备级」节点的名字才可信，服务节点会给出 SerialPort / Avrcp 这类噪音名
+                    if (!string.IsNullOrEmpty(friendly) && IsNameSource(inst) && !g.Names.Contains(friendly))
+                        g.Names.Add(friendly);
+                    // USB 设备固件上报的真实型号（如接收器的 "M8SE 2.4G"），优先于通用系统名
+                    if (!string.IsNullOrEmpty(busDesc) && IsNameSource(inst) && !g.Names.Contains(busDesc))
+                        g.Names.Add(busDesc);
+                    if (g.Instance == null) g.Instance = inst;
+                    if (container.HasValue && container.Value != Guid.Empty)
+                        g.Container = container.Value.ToString();
+                    if (battery.HasValue && (!g.Battery.HasValue || battery.Value > g.Battery.Value))
+                        g.Battery = battery.Value;
+                }
+            }
+            finally
+            {
+                Native.SetupDiDestroyDeviceInfoList(set);
+            }
+
+            // 2.4G 接收器的厂商电量协议（只针对已确认的富芮坤 A8A5:2255 方案）
+            try
+            {
+                foreach (HidBattery.Result r in HidBattery.QueryAll())
+                {
+                    foreach (Group g in groups.Values)
+                    {
+                        if (g.Container == null || r.Container == null) continue;
+                        if (!string.Equals(g.Container, r.Container, StringComparison.OrdinalIgnoreCase)) continue;
+                        if (!g.Battery.HasValue || r.Percent > g.Battery.Value)
+                        {
+                            g.Battery = r.Percent;
+                            g.Charging = r.Charging;
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            List<DeviceBattery> result = new List<DeviceBattery>();
+            foreach (Group g in groups.Values)
+            {
+                string kind = ClassifyKind(g);
+                bool hasBattery = g.Battery.HasValue;
+
+                // 只保留：能上报电量的设备，或键盘/鼠标/耳机这类真实外设
+                if (!hasBattery && kind == "其他") continue;
+                if (g.Names.Count == 0 && !hasBattery) continue;
+
+                string name = PickName(g.Names);
+                if (string.IsNullOrEmpty(name))
+                {
+                    if (kind == "键盘") name = "USB 键盘";
+                    else if (kind == "鼠标") name = "USB 鼠标";
+                    else if (kind == "键鼠") name = "2.4G 无线鼠标";
+                    else name = kind;
+                }
+
+                DeviceBattery d = new DeviceBattery();
+                d.Name = name;
+                d.Kind = kind;
+                d.Percent = g.Battery;
+                d.ReportsPower = hasBattery;
+                d.Charging = g.Charging;
+                d.Detail = !string.IsNullOrEmpty(g.Mac)
+                    ? "蓝牙 " + FormatMac(g.Mac)
+                    : ExtractDetail(g.Instance);
+                result.Add(d);
+            }
+
+            result.Sort(delegate(DeviceBattery a, DeviceBattery b)
+            {
+                int ka = KindOrder(a.Kind), kb = KindOrder(b.Kind);
+                if (ka != kb) return ka.CompareTo(kb);
+                return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
+            });
+
+            lock (_sigLock)
+            {
+                _batteryTargets = new List<string>(batteryNodes.Keys).ToArray();
+                _lastBatterySignature = BuildSignature(batteryNodes);
+            }
+
+            return result;
+        }
+
+        static int KindOrder(string kind)
+        {
+            if (kind == "键盘") return 0;
+            if (kind == "鼠标") return 1;
+            if (kind == "键鼠") return 2;
+            if (kind == "耳机") return 3;
+            return 4;
+        }
+
+        // 只看真实外设的硬件节点，排除 ACPI / ROOT / 软件设备（笔记本自带触控板、PS/2 键盘等）
+        static bool IsCandidate(string inst)
+        {
+            if (inst.StartsWith("ACPI\\", StringComparison.OrdinalIgnoreCase)) return false;
+            if (inst.StartsWith("ROOT\\", StringComparison.OrdinalIgnoreCase)) return false;
+            if (inst.StartsWith("SW\\", StringComparison.OrdinalIgnoreCase)) return false;
+            if (inst.StartsWith("BTHENUM\\DEV_", StringComparison.OrdinalIgnoreCase)) return true;
+            if (inst.StartsWith("BTHENUM\\{", StringComparison.OrdinalIgnoreCase)) return true;
+            if (inst.StartsWith("BTHLE\\DEV_", StringComparison.OrdinalIgnoreCase)) return true;
+            if (inst.StartsWith("BTHLEDEVICE\\", StringComparison.OrdinalIgnoreCase)) return true;
+            if (inst.StartsWith("BTHHFENUM\\", StringComparison.OrdinalIgnoreCase)) return true;
+            if (inst.StartsWith("HID\\VID_", StringComparison.OrdinalIgnoreCase)) return true;
+            if (inst.StartsWith("HID\\{00001812", StringComparison.OrdinalIgnoreCase)) return true;
+            if (inst.StartsWith("USB\\VID_", StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+
+        static bool IsNameSource(string inst)
+        {
+            return inst.StartsWith("BTHENUM\\DEV_", StringComparison.OrdinalIgnoreCase)
+                || inst.StartsWith("BTHLE\\DEV_", StringComparison.OrdinalIgnoreCase)
+                || inst.StartsWith("USB\\VID_", StringComparison.OrdinalIgnoreCase)
+                || inst.StartsWith("HID\\VID_", StringComparison.OrdinalIgnoreCase);
+        }
+
+        static bool TryExtractMac(string inst, out string mac)
+        {
+            mac = null;
+            if (string.IsNullOrEmpty(inst)) return false;
+            string[] tokens = inst.Split(new char[] { '\\', '_', '&' }, StringSplitOptions.RemoveEmptyEntries);
+            foreach (string tok in tokens)
+            {
+                if (tok.Length != 12) continue;
+                bool hex = true;
+                foreach (char c in tok)
+                {
+                    if (!Uri.IsHexDigit(c)) { hex = false; break; }
+                }
+                if (hex) { mac = tok.ToUpperInvariant(); return true; }
+            }
+            return false;
+        }
+
+        public static List<string> Dump()
+        {
+            List<string> lines = new List<string>();
+            IntPtr set = Native.SetupDiGetClassDevs(IntPtr.Zero, IntPtr.Zero, IntPtr.Zero,
+                Native.DIGCF_PRESENT | Native.DIGCF_ALLCLASSES);
+            if (set == IntPtr.Zero || set == new IntPtr(-1))
+            {
+                lines.Add("SetupDiGetClassDevs failed");
+                return lines;
+            }
+            try
+            {
+                Native.SP_DEVINFO_DATA did = new Native.SP_DEVINFO_DATA();
+                did.cbSize = (uint)Marshal.SizeOf(typeof(Native.SP_DEVINFO_DATA));
+                for (uint i = 0; Native.SetupDiEnumDeviceInfo(set, i, ref did); i++)
+                {
+                    string inst = Native.GetInstanceId(set, ref did);
+                    if (string.IsNullOrEmpty(inst)) continue;
+                    string cls = Native.GetRegString(set, ref did, Native.SPDRP_CLASS);
+                    string friendly = Native.GetRegString(set, ref did, Native.SPDRP_FRIENDLYNAME);
+                    string desc = Native.GetRegString(set, ref did, Native.SPDRP_DEVICEDESC);
+                    int? battery = Native.GetIntProp(set, ref did, Native.BluetoothBatteryFmtId, Native.BluetoothBatteryPid);
+                    Guid? container = Native.GetGuidProp(set, ref did, Native.ContainerIdFmtId, Native.ContainerIdPid);
+                    string mac;
+                    TryExtractMac(inst, out mac);
+                    lines.Add(string.Format(
+                        "cand={0} class={1} battery={2} mac={3} container={4} nameSrc={5}\r\n    inst={6}\r\n    friendly={7} | desc={8}",
+                        IsCandidate(inst),
+                        cls ?? "-",
+                        battery.HasValue ? battery.Value.ToString() : "-",
+                        mac ?? "-",
+                        container.HasValue ? container.Value.ToString() : "-",
+                        IsNameSource(inst),
+                        inst, friendly ?? "-", desc ?? "-"));
+                }
+            }
+            finally
+            {
+                Native.SetupDiDestroyDeviceInfoList(set);
+            }
+            return lines;
+        }
+
+        static string ClassifyKind(Group g)
+        {
+            bool keyboard = false, mouse = false, audio = false;
+            foreach (string c in g.Classes)
+            {
+                if (string.Equals(c, "Keyboard", StringComparison.OrdinalIgnoreCase)) keyboard = true;
+                else if (string.Equals(c, "Mouse", StringComparison.OrdinalIgnoreCase)) mouse = true;
+                else if (string.Equals(c, "MEDIA", StringComparison.OrdinalIgnoreCase)) audio = true;
+                else if (string.Equals(c, "AudioEndpoint", StringComparison.OrdinalIgnoreCase)) audio = true;
+            }
+            foreach (string n in g.Names)
+            {
+                if (n.IndexOf("键盘", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    n.IndexOf("Keyboard", StringComparison.OrdinalIgnoreCase) >= 0) keyboard = true;
+                if (n.IndexOf("鼠标", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    n.IndexOf("Mouse", StringComparison.OrdinalIgnoreCase) >= 0) mouse = true;
+                if (n.IndexOf("耳机", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    n.IndexOf("Headphone", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    n.IndexOf("Headset", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    n.IndexOf("AirPod", StringComparison.OrdinalIgnoreCase) >= 0) audio = true;
+            }
+            if (keyboard && mouse) return "键鼠";
+            if (keyboard) return "键盘";
+            if (mouse) return "鼠标";
+            if (audio) return "耳机";
+            return "其他";
+        }
+
+        static readonly string[] GenericWords = new string[]
+        {
+            "Microsoft", "蓝牙", "Bluetooth", "通用", "Generic", "枚举", "Enumerator",
+            "RFCOMM", "服务", "Service", "设备信息", "Device Information", "属性",
+            "Attribute", "HID", "符合", "Composite", "复合", "USB 输入设备",
+            "USB Input Device", "音频", "Audio", "音量", "Hands-Free", "Avrcp",
+            "A2DP", "GATT", "LE 通用", "外围设备", "Peripheral", "虚拟", "Virtual",
+            "System", "系统", "Camera", "摄像头"
+        };
+
+        static bool IsGeneric(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return true;
+            foreach (string w in GenericWords)
+                if (name.IndexOf(w, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            return false;
+        }
+
+        static string PickName(List<string> names)
+        {
+            string best = null;
+            int bestScore = int.MaxValue;
+            foreach (string n in names)
+            {
+                if (string.IsNullOrEmpty(n)) continue;
+                int score = (IsGeneric(n) ? 1000 : 0) + Math.Min(n.Length, 200);
+                if (score < bestScore) { bestScore = score; best = n; }
+            }
+            if (best != null && IsGeneric(best)) return null; // 全是通用名，交给 Kind 兜底
+            return best;
+        }
+
+        static string ExtractDetail(string inst)
+        {
+            if (string.IsNullOrEmpty(inst)) return "";
+            // BTHENUM\DEV_4142EFE46081\... -> 蓝牙地址
+            int dev = inst.IndexOf("DEV_", StringComparison.OrdinalIgnoreCase);
+            if (dev >= 0)
+            {
+                string tail = inst.Substring(dev + 4);
+                int cut = tail.IndexOf('\\');
+                if (cut > 0) tail = tail.Substring(0, cut);
+                if (tail.Length >= 12)
+                    return "蓝牙 " + FormatMac(tail.Substring(tail.Length - 12));
+            }
+            int vid = inst.IndexOf("VID_", StringComparison.OrdinalIgnoreCase);
+            int pid = inst.IndexOf("PID_", StringComparison.OrdinalIgnoreCase);
+            if (vid >= 0 && pid > vid)
+            {
+                string v = inst.Substring(vid + 4, 4);
+                string p = inst.Substring(pid + 4, 4);
+                return "USB " + v + ":" + p;
+            }
+            return "";
+        }
+
+        static string FormatMac(string hex)
+        {
+            if (hex.Length != 12) return hex;
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < 12; i += 2)
+            {
+                if (sb.Length > 0) sb.Append(':');
+                sb.Append(hex.Substring(i, 2));
+            }
+            return sb.ToString().ToUpperInvariant();
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 用于把后台扫描结果切回 UI 线程
+    // ------------------------------------------------------------------
+
+    sealed class UiInvoker : Control
+    {
+        public event EventHandler DeviceChanged;
+
+        public UiInvoker()
+        {
+            IntPtr h = this.Handle; // 强制创建句柄
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == 0x0219) // WM_DEVICECHANGE：设备插拔 / 配对变化
+            {
+                EventHandler h = DeviceChanged;
+                if (h != null) h(this, EventArgs.Empty);
+            }
+            base.WndProc(ref m);
+        }
+    }
+
+    // 轻量蓝牙电量变化监听：每 15 秒只读已发现节点的 DEVPKEY_Bluetooth_Battery（纯设备属性，不走 GATT），
+    // 发现 Windows 收到了新的电量就触发一次完整刷新，避免要等 6 小时才发现掉到 5% 或正在充电。
+    sealed class BatteryWatcher : IDisposable
+    {
+        readonly System.Threading.Timer _timer;
+        readonly object _lock = new object();
+        string _baseline;
+        int _busy;
+        public event EventHandler Changed;
+
+        public BatteryWatcher()
+        {
+            _timer = new System.Threading.Timer(Tick, null, 15000, 15000);
+        }
+
+        public void SetBaseline(string signature)
+        {
+            if (signature == null) return;
+            lock (_lock) _baseline = signature;
+        }
+
+        void Tick(object state)
+        {
+            if (Interlocked.Exchange(ref _busy, 1) != 0) return;
+            try
+            {
+                string sig = BatteryReader.ReadBatterySignature();
+                bool changed = false;
+                lock (_lock)
+                {
+                    if (_baseline == null) _baseline = sig;
+                    else if (sig != _baseline)
+                    {
+                        _baseline = sig;
+                        changed = true;
+                    }
+                }
+                if (changed)
+                {
+                    EventHandler h = Changed;
+                    if (h != null) h(this, EventArgs.Empty);
+                }
+            }
+            catch { }
+            finally { Interlocked.Exchange(ref _busy, 0); }
+        }
+
+        public void Dispose()
+        {
+            _timer.Dispose();
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 任务栏内嵌电量条：在系统托盘左侧贴一个不可激活的透明子窗口（Shell_TrayWnd 的子窗口），
+    // 直接显示 图标 + 百分比，与系统托盘图标处在同一行。
+    // 布局与交互参考 Igor-Chernykh/Wireless_Device-Battery-Monitor 的 widget.cpp。
+    // ------------------------------------------------------------------
+
+    sealed class TaskbarWidget : IDisposable
+    {
+        sealed class Piece
+        {
+            public string Glyph;
+            public string Text;
+            public float SizePx;
+            public Color Color;
+            public int Alpha;
+            public float GapBefore;
+            public float GapAfter;
+            public bool Divider;
+            public float Width;
+            public float Height;
+        }
+
+        const string ClassName = "BatteryTrayTaskbarWidget";
+        const uint WS_CHILD = 0x40000000, WS_CLIPSIBLINGS = 0x04000000, WS_VISIBLE = 0x10000000;
+        const uint WS_EX_LAYERED = 0x00080000, WS_EX_NOACTIVATE = 0x08000000;
+        const uint SWP_NOACTIVATE = 0x0010, SWP_SHOWWINDOW = 0x0040;
+        const uint ULW_ALPHA = 2;
+        const int GWL_EXSTYLE = -20, GW_HWNDPREV = 3;
+        const int WS_EX_LAYOUTRTL = 0x00400000;
+        const uint TME_LEAVE = 2;
+        const uint WM_MOUSEMOVE = 0x0200, WM_LBUTTONUP = 0x0202, WM_RBUTTONUP = 0x0205;
+        const uint WM_MOUSELEAVE = 0x02A3, WM_MOUSEACTIVATE = 0x0021;
+        const int MA_NOACTIVATE = 3;
+        const uint ERROR_CLASS_ALREADY_EXISTS = 1410;
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct RECT { public int Left, Top, Right, Bottom; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct POINT { public int X, Y; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct SIZE { public int CX, CY; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct BLENDFUNCTION
+        {
+            public byte BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct TRACKMOUSEEVENT
+        {
+            public uint cbSize, dwFlags;
+            public IntPtr hwndTrack;
+            public uint dwHoverTime;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct BITMAPINFOHEADER
+        {
+            public uint biSize;
+            public int biWidth, biHeight;
+            public ushort biPlanes, biBitCount;
+            public uint biCompression, biSizeImage;
+            public int biXPelsPerMeter, biYPelsPerMeter;
+            public uint biClrUsed, biClrImportant;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct BITMAPINFO
+        {
+            public BITMAPINFOHEADER bmiHeader;
+            public uint bmiColors;
+        }
+
+        delegate IntPtr WndProcDelegate(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct WNDCLASSEXW
+        {
+            public uint cbSize, style;
+            public WndProcDelegate lpfnWndProc;
+            public int cbClsExtra, cbWndExtra;
+            public IntPtr hInstance, hIcon, hCursor, hbrBackground;
+            public string lpszMenuName, lpszClassName;
+            public IntPtr hIconSm;
+        }
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern IntPtr FindWindowW(string cls, string title);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern IntPtr FindWindowExW(IntPtr parent, IntPtr after, string cls, string title);
+        [DllImport("user32.dll")]
+        static extern bool IsWindow(IntPtr h);
+        [DllImport("user32.dll")]
+        static extern bool IsWindowVisible(IntPtr h);
+        [DllImport("user32.dll")]
+        static extern bool GetWindowRect(IntPtr h, out RECT r);
+        [DllImport("user32.dll")]
+        static extern bool GetClientRect(IntPtr h, out RECT r);
+        [DllImport("user32.dll")]
+        static extern bool ScreenToClient(IntPtr h, ref POINT p);
+        [DllImport("user32.dll", SetLastError = true)]
+        static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+        [DllImport("user32.dll")]
+        static extern IntPtr GetWindow(IntPtr h, uint cmd);
+        [DllImport("user32.dll")]
+        static extern int GetWindowLongW(IntPtr h, int index);
+        [DllImport("user32.dll")]
+        static extern uint GetDpiForWindow(IntPtr h);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern ushort RegisterClassExW(ref WNDCLASSEXW wc);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern IntPtr CreateWindowExW(uint exStyle, string cls, string name, uint style,
+            int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr inst, IntPtr param);
+        [DllImport("user32.dll")]
+        static extern bool DestroyWindow(IntPtr h);
+        [DllImport("user32.dll")]
+        static extern IntPtr DefWindowProcW(IntPtr h, uint msg, IntPtr wp, IntPtr lp);
+        [DllImport("user32.dll")]
+        static extern bool TrackMouseEvent(ref TRACKMOUSEEVENT tme);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern IntPtr LoadCursorW(IntPtr inst, IntPtr name);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        static extern IntPtr GetModuleHandleW(string name);
+        [DllImport("user32.dll")]
+        static extern IntPtr GetDC(IntPtr h);
+        [DllImport("user32.dll")]
+        static extern int ReleaseDC(IntPtr h, IntPtr dc);
+        [DllImport("user32.dll", SetLastError = true)]
+        static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr hdcDst, IntPtr pptDst, ref SIZE psize,
+            IntPtr hdcSrc, ref POINT pptSrc, uint crKey, ref BLENDFUNCTION pblend, uint flags);
+        [DllImport("gdi32.dll")]
+        static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+        [DllImport("gdi32.dll")]
+        static extern bool DeleteDC(IntPtr hdc);
+        [DllImport("gdi32.dll")]
+        static extern IntPtr SelectObject(IntPtr hdc, IntPtr obj);
+        [DllImport("gdi32.dll")]
+        static extern bool DeleteObject(IntPtr obj);
+        [DllImport("gdi32.dll", SetLastError = true)]
+        static extern IntPtr CreateDIBSection(IntPtr hdc, ref BITMAPINFO pbmi, uint usage,
+            out IntPtr bits, IntPtr hSection, uint offset);
+        [DllImport("kernel32.dll", EntryPoint = "RtlMoveMemory")]
+        static extern void CopyMemory(IntPtr dst, IntPtr src, int len);
+
+        static TaskbarWidget _active;
+        static WndProcDelegate _wndProc;
+        static bool _registered;
+
+        IntPtr _hwnd = IntPtr.Zero, _taskbar = IntPtr.Zero, _notify = IntPtr.Zero;
+        IntPtr _inst;
+        readonly System.Windows.Forms.Timer _timer;
+        readonly System.Windows.Forms.Timer _tipTimer;
+        readonly TipForm _tip;
+        List<DeviceBattery> _devices = new List<DeviceBattery>();
+        bool _enabled;
+        bool _hover;
+        bool _light;
+        bool _dirty = true;
+        int _dpi = 96;
+        int _w, _h;
+        int _lastLeft = -1, _lastW = -1, _lastH = -1;
+        IntPtr _lastTaskbar = IntPtr.Zero;
+        string _tipText = "外设电量";
+
+        public event EventHandler Click;
+        public event EventHandler RightClick;
+
+        public TaskbarWidget(bool enabled)
+        {
+            _enabled = enabled;
+            _active = this;
+            _inst = GetModuleHandleW(null);
+            _light = ReadLightTheme();
+            _dpi = DpiForTaskbar();
+            _timer = new System.Windows.Forms.Timer();
+            _timer.Interval = 1000;
+            _timer.Tick += delegate { Ensure(); };
+            _timer.Start();
+
+            _tip = new TipForm();
+            _tipTimer = new System.Windows.Forms.Timer();
+            _tipTimer.Interval = 450;
+            _tipTimer.Tick += delegate
+            {
+                _tipTimer.Stop();
+                if (_hover && _hwnd != IntPtr.Zero) ShowTip();
+            };
+            Ensure();
+        }
+
+        public void SetEnabled(bool enabled)
+        {
+            if (_enabled == enabled) return;
+            _enabled = enabled;
+            if (!enabled)
+            {
+                Destroy();
+            }
+            else
+            {
+                _dirty = true;
+                Ensure();
+            }
+        }
+
+        public void SetDevices(List<DeviceBattery> devices)
+        {
+            _devices = devices != null ? new List<DeviceBattery>(devices) : new List<DeviceBattery>();
+            _tipText = BuildTipText();
+            HideTip();
+            _dirty = true;
+            if (_hwnd != IntPtr.Zero)
+            {
+                Repaint();
+                _dirty = false;
+                UpdatePosition();
+            }
+        }
+
+        public void Dispose()
+        {
+            _timer.Stop();
+            _timer.Dispose();
+            _tipTimer.Stop();
+            _tipTimer.Dispose();
+            _tip.Dispose();
+            Destroy();
+            if (_active == this) _active = null;
+        }
+
+        // ---- 生命周期与定位 ----
+
+        void Ensure()
+        {
+            if (!_enabled) return;
+
+            IntPtr tb = FindWindowW("Shell_TrayWnd", null);
+            IntPtr notify = tb != IntPtr.Zero ? FindWindowExW(tb, IntPtr.Zero, "TrayNotifyWnd", null) : IntPtr.Zero;
+            if (tb == IntPtr.Zero || notify == IntPtr.Zero)
+            {
+                if (_hwnd != IntPtr.Zero) Destroy();
+                return;
+            }
+            if (_hwnd == IntPtr.Zero || tb != _taskbar || !IsWindow(_hwnd))
+            {
+                Destroy();
+                _taskbar = tb;
+                Create();
+            }
+            _notify = notify;
+            if (_hwnd == IntPtr.Zero) return;
+
+            bool light = ReadLightTheme();
+            int dpi = DpiForTaskbar();
+            if (light != _light || dpi != _dpi)
+            {
+                _light = light;
+                _dpi = dpi;
+                _dirty = true;
+            }
+            if (_dirty)
+            {
+                Repaint();
+                _dirty = false;
+            }
+            UpdatePosition();
+        }
+
+        int DpiForTaskbar()
+        {
+            try
+            {
+                IntPtr tb = _taskbar != IntPtr.Zero ? _taskbar : FindWindowW("Shell_TrayWnd", null);
+                if (tb != IntPtr.Zero)
+                {
+                    uint d = GetDpiForWindow(tb);
+                    if (d >= 72) return (int)d;
+                }
+            }
+            catch { }
+            return 96;
+        }
+
+        static bool ReadLightTheme()
+        {
+            try
+            {
+                object v = Registry.GetValue(
+                    @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+                    "SystemUsesLightTheme", 0);
+                if (v is int) return (int)v != 0;
+            }
+            catch { }
+            return false;
+        }
+
+        void Create()
+        {
+            if (_taskbar == IntPtr.Zero) return;
+
+            if (!_registered)
+            {
+                WNDCLASSEXW wc = new WNDCLASSEXW();
+                wc.cbSize = (uint)Marshal.SizeOf(typeof(WNDCLASSEXW));
+                _wndProc = new WndProcDelegate(StaticWndProc);
+                wc.lpfnWndProc = _wndProc;
+                wc.hInstance = _inst;
+                wc.hCursor = LoadCursorW(IntPtr.Zero, new IntPtr(32512)); // IDC_ARROW
+                wc.lpszClassName = ClassName;
+                if (RegisterClassExW(ref wc) == 0 && Marshal.GetLastWin32Error() != ERROR_CLASS_ALREADY_EXISTS)
+                    return;
+                _registered = true;
+            }
+
+            _hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_NOACTIVATE, ClassName, "",
+                WS_CHILD | WS_CLIPSIBLINGS | WS_VISIBLE, 0, 0, 1, 1, _taskbar, IntPtr.Zero, _inst, IntPtr.Zero);
+            if (_hwnd == IntPtr.Zero) return;
+
+            _lastLeft = -1; _lastW = -1; _lastH = -1; _lastTaskbar = IntPtr.Zero;
+            _dirty = true;
+        }
+
+        void Destroy()
+        {
+            _tipTimer.Stop();
+            HideTip();
+            if (_hwnd != IntPtr.Zero)
+            {
+                IntPtr h = _hwnd;
+                _hwnd = IntPtr.Zero;
+                DestroyWindow(h);
+            }
+            _taskbar = IntPtr.Zero;
+            _notify = IntPtr.Zero;
+            _lastLeft = -1; _lastW = -1; _lastH = -1; _lastTaskbar = IntPtr.Zero;
+            _hover = false;
+        }
+
+        void UpdatePosition()
+        {
+            if (_hwnd == IntPtr.Zero || _notify == IntPtr.Zero || _w <= 0 || _h <= 0) return;
+
+            RECT tr, br;
+            if (!GetWindowRect(_notify, out tr)) return;
+            if (!GetWindowRect(_taskbar, out br)) return;
+
+            bool rtl = (GetWindowLongW(_taskbar, GWL_EXSTYLE) & WS_EX_LAYOUTRTL) != 0;
+            int edge = rtl ? tr.Right : tr.Left;
+
+            // Windows 10 的「资讯和兴趣」紧挨托盘左侧
+            if (!rtl)
+            {
+                IntPtr feeds = FindWindowExW(_taskbar, IntPtr.Zero, "ShellFeedsTaskbarViewWindow", null);
+                if (feeds != IntPtr.Zero && IsWindowVisible(feeds))
+                {
+                    RECT fr;
+                    if (GetWindowRect(feeds, out fr) && fr.Left < edge && fr.Right > fr.Left) edge = fr.Left;
+                }
+            }
+
+            POINT p = new POINT();
+            p.X = edge;
+            p.Y = br.Top;
+            ScreenToClient(_taskbar, ref p);
+
+            float s = _dpi / 96f;
+            int left = p.X - _w - (int)Math.Round(2f * s);
+
+            // Windows 10：任务按钮在 ReBarWindow32 里，收窄它以免按钮滑到电量条下面
+            IntPtr comp = FindWindowExW(_taskbar, IntPtr.Zero, "Windows.UI.Composition.DesktopWindowContentBridge", null);
+            if (comp == IntPtr.Zero)
+            {
+                IntPtr rebar = FindWindowExW(_taskbar, IntPtr.Zero, "ReBarWindow32", null);
+                if (rebar != IntPtr.Zero)
+                {
+                    RECT rr;
+                    if (GetWindowRect(rebar, out rr))
+                    {
+                        POINT tl = new POINT();
+                        tl.X = rtl ? rr.Right : rr.Left;
+                        tl.Y = rr.Top;
+                        ScreenToClient(_taskbar, ref tl);
+                        if (tl.X + (rr.Right - rr.Left) > left && left > tl.X)
+                            SetWindowPos(rebar, IntPtr.Zero, tl.X, tl.Y, left - tl.X, rr.Bottom - rr.Top, SWP_NOACTIVATE);
+                    }
+                }
+            }
+
+            bool covered = GetWindow(_hwnd, GW_HWNDPREV) != IntPtr.Zero;
+            bool changed = left != _lastLeft || _w != _lastW || _h != _lastH || _taskbar != _lastTaskbar;
+            if (covered || changed)
+            {
+                SetWindowPos(_hwnd, IntPtr.Zero, left, 0, _w, _h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                _lastLeft = left; _lastW = _w; _lastH = _h; _lastTaskbar = _taskbar;
+            }
+        }
+
+        // ---- 窗口消息 ----
+
+        static IntPtr StaticWndProc(IntPtr hwnd, uint msg, IntPtr wp, IntPtr lp)
+        {
+            TaskbarWidget w = _active;
+            if (w != null) return w.WndProc(hwnd, msg, wp, lp);
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+
+        IntPtr WndProc(IntPtr hwnd, uint msg, IntPtr wp, IntPtr lp)
+        {
+            if (msg == WM_MOUSEMOVE)
+            {
+                if (!_hover)
+                {
+                    _hover = true;
+                    TRACKMOUSEEVENT tme = new TRACKMOUSEEVENT();
+                    tme.cbSize = (uint)Marshal.SizeOf(typeof(TRACKMOUSEEVENT));
+                    tme.dwFlags = TME_LEAVE;
+                    tme.hwndTrack = hwnd;
+                    TrackMouseEvent(ref tme);
+                    Repaint();
+                    _tipTimer.Stop();
+                    _tipTimer.Start();
+                }
+                return IntPtr.Zero;
+            }
+            if (msg == WM_MOUSELEAVE)
+            {
+                _hover = false;
+                _tipTimer.Stop();
+                HideTip();
+                Repaint();
+                return IntPtr.Zero;
+            }
+            if (msg == WM_LBUTTONUP)
+            {
+                _tipTimer.Stop();
+                HideTip();
+                EventHandler h = Click;
+                if (h != null) h(this, EventArgs.Empty);
+                return IntPtr.Zero;
+            }
+            if (msg == WM_RBUTTONUP)
+            {
+                _tipTimer.Stop();
+                HideTip();
+                EventHandler h = RightClick;
+                if (h != null) h(this, EventArgs.Empty);
+                return IntPtr.Zero;
+            }
+            if (msg == WM_MOUSEACTIVATE) return new IntPtr(MA_NOACTIVATE);
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+
+        // ---- 内容 ----
+
+        static int WidgetOrder(string kind)
+        {
+            if (kind == "键鼠" || kind == "鼠标") return 0;
+            if (kind == "键盘") return 1;
+            if (kind == "耳机") return 2;
+            return 3;
+        }
+
+        static char KindGlyph(DeviceBattery d)
+        {
+            if (d.Kind == "耳机") return (char)0xE7F6;      // Headphone
+            if (d.Kind == "鼠标" || d.Kind == "键鼠") return (char)0xE962; // Mouse
+            if (d.Kind == "键盘") return (char)0xE765;      // KeyboardClassic
+            if (d.Kind == "手柄") return (char)0xE7FC;      // Game
+            if (d.Detail != null && d.Detail.StartsWith("蓝牙")) return (char)0xE702; // Bluetooth
+            return (char)0xE772;                            // Devices
+        }
+
+        List<Piece> BuildPieces(float s)
+        {
+            Color fg = _light ? Color.FromArgb(28, 28, 28) : Color.FromArgb(245, 245, 245);
+            Color good = _light ? Color.FromArgb(22, 138, 76) : Color.FromArgb(82, 198, 118);
+            Color low = _light ? Color.FromArgb(196, 36, 48) : Color.FromArgb(255, 96, 96);
+            Color charge = _light ? Color.FromArgb(0, 108, 205) : Color.FromArgb(96, 200, 255);
+            Color sep = _light ? Color.FromArgb(0, 0, 0) : Color.FromArgb(255, 255, 255);
+
+            List<DeviceBattery> shown = new List<DeviceBattery>();
+            foreach (DeviceBattery d in _devices)
+                if (d.Percent.HasValue) shown.Add(d);
+            shown.Sort(delegate(DeviceBattery a, DeviceBattery b)
+            {
+                int ka = WidgetOrder(a.Kind), kb = WidgetOrder(b.Kind);
+                if (ka != kb) return ka.CompareTo(kb);
+                return string.Compare(a.Name, b.Name, StringComparison.CurrentCultureIgnoreCase);
+            });
+
+            List<Piece> list = new List<Piece>();
+            if (shown.Count == 0)
+            {
+                Piece ph = new Piece();
+                ph.Glyph = ((char)0xE996).ToString(); // BatteryUnknown
+                ph.SizePx = 16f; ph.Color = fg; ph.Alpha = 130;
+                list.Add(ph);
+                return list;
+            }
+
+            for (int i = 0; i < shown.Count; i++)
+            {
+                DeviceBattery d = shown[i];
+                int pct = d.Percent.Value;
+                bool charging = d.Charging == true;
+                bool lowBat = pct <= 20 && !charging;
+
+                Piece icon = new Piece();
+                icon.Glyph = KindGlyph(d).ToString();
+                icon.SizePx = 16f; icon.Color = fg; icon.Alpha = d.Offline ? 130 : 255;
+                icon.GapAfter = 4f * s;
+                list.Add(icon);
+
+                Piece text = new Piece();
+                text.Text = pct + "%";
+                text.SizePx = 13.5f;
+                // 充电中：百分比改为蓝色并紧跟醒目的闪电图标，和普通绿色百分比明显区分
+                text.Color = charging ? charge : (lowBat ? low : good);
+                text.Alpha = d.Offline ? 105 : 255;
+                text.GapAfter = charging ? 3f * s : 0;
+                list.Add(text);
+
+                if (charging)
+                {
+                    Piece bolt = new Piece();
+                    bolt.Glyph = ((char)0xE945).ToString(); // LightningBolt
+                    bolt.SizePx = 14f; bolt.Color = charge; bolt.Alpha = 255;
+                    list.Add(bolt);
+                }
+
+                if (i < shown.Count - 1)
+                {
+                    Piece div = new Piece();
+                    div.Divider = true; div.Color = sep; div.Alpha = 60;
+                    div.GapBefore = 8f * s; div.GapAfter = 8f * s;
+                    list.Add(div);
+                }
+            }
+            return list;
+        }
+
+        string BuildTipText()
+        {
+            StringBuilder sb = new StringBuilder();
+            foreach (DeviceBattery d in _devices)
+            {
+                if (!d.Percent.HasValue) continue;
+                if (sb.Length > 0) sb.Append('\n');
+                sb.Append(d.Name).Append('：').Append(d.Percent.Value).Append('%');
+                if (d.Charging == true) sb.Append("（充电中）");
+                if (d.Offline) sb.Append("（").Append(d.Detail).Append("）");
+                else if (d.Percent.Value <= 20) sb.Append("（电量偏低）");
+            }
+            if (sb.Length == 0) sb.Append("外设电量：暂未发现可显示的外设");
+            return sb.ToString();
+        }
+
+        void ShowTip()
+        {
+            if (_hwnd == IntPtr.Zero || !IsWindow(_hwnd)) return;
+            RECT wr;
+            if (!GetWindowRect(_hwnd, out wr)) return;
+            _tip.ShowFor(_tipText, new Rectangle(wr.Left, wr.Top, wr.Right - wr.Left, wr.Bottom - wr.Top));
+        }
+
+        void HideTip()
+        {
+            _tip.HideTip();
+        }
+
+        // ---- 绘制 ----
+
+        static FontFamily PickFamily(string first, string second)
+        {
+            try { return new FontFamily(first); } catch { }
+            try { return new FontFamily(second); } catch { }
+            return new FontFamily(GenericFontFamilies.SansSerif);
+        }
+
+        static GraphicsPath RoundRect(RectangleF r, float radius)
+        {
+            GraphicsPath p = new GraphicsPath();
+            float d = radius * 2f;
+            if (d <= 0 || r.Width <= 0 || r.Height <= 0)
+            {
+                p.AddRectangle(r);
+                return p;
+            }
+            if (d > r.Width) d = r.Width;
+            if (d > r.Height) d = r.Height;
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+
+        void Repaint()
+        {
+            if (_hwnd == IntPtr.Zero || _taskbar == IntPtr.Zero) return;
+
+            RECT bar;
+            if (!GetClientRect(_taskbar, out bar)) return;
+            int H = bar.Bottom - bar.Top;
+            if (H <= 0) return;
+            float s = _dpi / 96f;
+
+            List<Piece> pieces = BuildPieces(s);
+            int W;
+            using (Bitmap measure = new Bitmap(1, 1, PixelFormat.Format32bppPArgb))
+            using (Graphics mg = Graphics.FromImage(measure))
+            using (FontFamily iconFam = PickFamily("Segoe Fluent Icons", "Segoe MDL2 Assets"))
+            using (FontFamily textFam = PickFamily("Segoe UI Semibold", "Segoe UI"))
+            using (StringFormat sf = new StringFormat(StringFormat.GenericTypographic))
+            {
+                sf.FormatFlags |= StringFormatFlags.NoWrap | StringFormatFlags.MeasureTrailingSpaces;
+                foreach (Piece p in pieces)
+                {
+                    if (p.Divider)
+                    {
+                        p.Width = 1f * s;
+                        p.Height = 0;
+                        continue;
+                    }
+                    bool glyph = p.Glyph != null;
+                    using (Font f = new Font(glyph ? iconFam : textFam, p.SizePx * s, FontStyle.Regular, GraphicsUnit.Pixel))
+                    {
+                        SizeF sz = mg.MeasureString(glyph ? p.Glyph : p.Text, f, 1000, sf);
+                        p.Width = sz.Width;
+                        p.Height = sz.Height;
+                    }
+                }
+                float total = 16f * s;
+                foreach (Piece p in pieces) total += p.GapBefore + p.Width + p.GapAfter;
+                W = (int)Math.Ceiling(total);
+            }
+            if (W <= 0) return;
+
+            using (Bitmap bmp = new Bitmap(W, H, PixelFormat.Format32bppPArgb))
+            {
+                using (Graphics g = Graphics.FromImage(bmp))
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                    g.PixelOffsetMode = PixelOffsetMode.Half;
+                    // 几乎全透明（alpha=1）的底：整条区域都能接收鼠标，同时不遮住任务栏背景
+                    g.Clear(Color.FromArgb(1, 0, 0, 0));
+
+                    if (_hover)
+                    {
+                        RectangleF hr = new RectangleF(4f * s, 4f * s, W - 8f * s, H - 8f * s);
+                        using (GraphicsPath path = RoundRect(hr, 4f * s))
+                        using (SolidBrush br = new SolidBrush(_light ? Color.FromArgb(24, 0, 0, 0) : Color.FromArgb(28, 255, 255, 255)))
+                            g.FillPath(br, path);
+                    }
+
+                    using (FontFamily iconFam = PickFamily("Segoe Fluent Icons", "Segoe MDL2 Assets"))
+                    using (FontFamily textFam = PickFamily("Segoe UI Semibold", "Segoe UI"))
+                    using (StringFormat sf = new StringFormat(StringFormat.GenericTypographic))
+                    {
+                        sf.FormatFlags |= StringFormatFlags.NoWrap;
+                        float x = 8f * s;
+                        foreach (Piece p in pieces)
+                        {
+                            x += p.GapBefore;
+                            if (p.Divider)
+                            {
+                                float dh = 15f * s;
+                                using (Pen pen = new Pen(Color.FromArgb(p.Alpha, p.Color), 1f * s))
+                                    g.DrawLine(pen, x + p.Width / 2f, (H - dh) / 2f, x + p.Width / 2f, (H + dh) / 2f);
+                            }
+                            else
+                            {
+                                bool glyph = p.Glyph != null;
+                                using (Font f = new Font(glyph ? iconFam : textFam, p.SizePx * s, FontStyle.Regular, GraphicsUnit.Pixel))
+                                using (SolidBrush br = new SolidBrush(Color.FromArgb(p.Alpha, p.Color)))
+                                {
+                                    float y = (H - p.Height) / 2f;
+                                    g.DrawString(glyph ? p.Glyph : p.Text, f, br, x, y, sf);
+                                }
+                            }
+                            x += p.Width + p.GapAfter;
+                        }
+                    }
+                }
+                PushBitmap(bmp, W, H);
+            }
+            _w = W;
+            _h = H;
+        }
+
+        void PushBitmap(Bitmap bmp, int W, int H)
+        {
+            BitmapData bd = bmp.LockBits(new Rectangle(0, 0, W, H), ImageLockMode.ReadOnly, PixelFormat.Format32bppPArgb);
+            try
+            {
+                IntPtr screen = GetDC(IntPtr.Zero);
+                IntPtr mem = CreateCompatibleDC(screen);
+                try
+                {
+                    BITMAPINFO bi = new BITMAPINFO();
+                    bi.bmiHeader.biSize = (uint)Marshal.SizeOf(typeof(BITMAPINFOHEADER));
+                    bi.bmiHeader.biWidth = W;
+                    bi.bmiHeader.biHeight = -H; // top-down
+                    bi.bmiHeader.biPlanes = 1;
+                    bi.bmiHeader.biBitCount = 32;
+                    bi.bmiHeader.biCompression = 0;
+                    IntPtr bits;
+                    IntPtr hbmp = CreateDIBSection(mem, ref bi, 0, out bits, IntPtr.Zero, 0);
+                    if (hbmp == IntPtr.Zero) return;
+                    try
+                    {
+                        int row = W * 4;
+                        for (int y = 0; y < H; y++)
+                            CopyMemory(new IntPtr(bits.ToInt64() + (long)y * row),
+                                new IntPtr(bd.Scan0.ToInt64() + (long)y * bd.Stride), row);
+                        IntPtr old = SelectObject(mem, hbmp);
+                        POINT src = new POINT();
+                        SIZE size = new SIZE();
+                        size.CX = W; size.CY = H;
+                        BLENDFUNCTION bf = new BLENDFUNCTION();
+                        bf.BlendOp = 0;              // AC_SRC_OVER
+                        bf.BlendFlags = 0;
+                        bf.SourceConstantAlpha = 255;
+                        bf.AlphaFormat = 1;          // AC_SRC_ALPHA
+                        UpdateLayeredWindow(_hwnd, screen, IntPtr.Zero, ref size, mem, ref src, 0, ref bf, ULW_ALPHA);
+                        SelectObject(mem, old);
+                    }
+                    finally
+                    {
+                        DeleteObject(hbmp);
+                    }
+                }
+                finally
+                {
+                    DeleteDC(mem);
+                    ReleaseDC(IntPtr.Zero, screen);
+                }
+            }
+            finally
+            {
+                bmp.UnlockBits(bd);
+            }
+        }
+    }
+
+    // 任务栏电量条的自绘悬浮提示框（分层子窗口上原生 Tooltip 无法稳定挂接，改为独立无激活弹窗）。
+    sealed class TipForm : Form
+    {
+        readonly System.Windows.Forms.Timer _hideTimer;
+        int _tipW, _tipH;
+
+        public TipForm()
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            TopMost = true;
+            StartPosition = FormStartPosition.Manual;
+            BackColor = Color.FromArgb(32, 32, 32);
+            DoubleBuffered = true;
+            AutoScaleMode = AutoScaleMode.None;
+            Cursor = Cursors.Default;
+            _hideTimer = new System.Windows.Forms.Timer();
+            _hideTimer.Interval = 4000;
+            _hideTimer.Tick += delegate { _hideTimer.Stop(); Hide(); };
+        }
+
+        protected override bool ShowWithoutActivation
+        {
+            get { return true; }
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= 0x08000000 | 0x00000080; // WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+                return cp;
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _hideTimer.Stop();
+                _hideTimer.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+
+        string _text = "";
+
+        public void ShowFor(string text, Rectangle anchor)
+        {
+            if (string.IsNullOrEmpty(text)) return;
+            _text = text;
+            float scale = DeviceDpi / 96f;
+            if (scale <= 0) scale = 1f;
+
+            using (Font font = new Font("Microsoft YaHei UI", 13f * scale, FontStyle.Regular, GraphicsUnit.Pixel))
+            using (Graphics g = CreateGraphics())
+            {
+                Size proposed = new Size((int)(420 * scale), (int)(600 * scale));
+                Size measured = TextRenderer.MeasureText(g, text, font, proposed,
+                    TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.WordBreak);
+                int padX = (int)Math.Round(11f * scale);
+                int padY = (int)Math.Round(8f * scale);
+                _tipW = measured.Width + padX * 2;
+                _tipH = measured.Height + padY * 2;
+            }
+
+            Rectangle wa = Screen.PrimaryScreen.WorkingArea;
+            try { wa = Screen.FromPoint(new Point(anchor.Left, anchor.Bottom - 1)).WorkingArea; } catch { }
+
+            int x = anchor.Right - _tipW;
+            if (x < wa.Left + 4) x = wa.Left + 4;
+            if (x + _tipW > wa.Right - 4) x = wa.Right - 4 - _tipW;
+            int y = anchor.Top - _tipH - (int)(6 * scale);
+            if (y < wa.Top + 4) y = wa.Top + 4;
+
+            Bounds = new Rectangle(x, y, _tipW, _tipH);
+            Region old = Region;
+            using (GraphicsPath path = RoundedPath(new RectangleF(0, 0, _tipW, _tipH), 6f * scale))
+                Region = new Region(path);
+            if (old != null) old.Dispose();
+            if (!Visible) Show();
+            Invalidate();
+            _hideTimer.Stop();
+            _hideTimer.Start();
+        }
+
+        public void HideTip()
+        {
+            _hideTimer.Stop();
+            if (Visible) Hide();
+        }
+
+        static GraphicsPath RoundedPath(RectangleF r, float radius)
+        {
+            GraphicsPath p = new GraphicsPath();
+            float d = radius * 2f;
+            if (d <= 0 || d > r.Width) d = r.Width;
+            if (d > r.Height) d = r.Height;
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            float scale = DeviceDpi / 96f;
+            if (scale <= 0) scale = 1f;
+            int padX = (int)Math.Round(11f * scale);
+            int padY = (int)Math.Round(8f * scale);
+            using (Font font = new Font("Microsoft YaHei UI", 13f * scale, FontStyle.Regular, GraphicsUnit.Pixel))
+                TextRenderer.DrawText(e.Graphics, _text, font, new Rectangle(padX, padY, _tipW - padX * 2, _tipH - padY * 2),
+                    Color.FromArgb(248, 248, 248),
+                    TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.WordBreak);
+        }
+    }
+
+    // 任务栏/托盘弹出的右键菜单。必须带 WS_EX_TOOLWINDOW，否则由自绘电量条弹出时
+    // Windows 会把它当成普通应用窗口，在任务栏多出一个默认图标的按钮。
+    sealed class TrayMenu : ContextMenuStrip
+    {
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= 0x00000080; // WS_EX_TOOLWINDOW
+                return cp;
+            }
+        }
+    }
+
+    // 二级子菜单（如「检查间隔」）是独立的 WinForms 弹出窗口，不会继承主菜单的样式，
+    // 同样需要 WS_EX_TOOLWINDOW，否则展开子菜单时任务栏也会多出默认图标按钮。
+    sealed class TraySubMenu : ToolStripDropDownMenu
+    {
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= 0x00000080; // WS_EX_TOOLWINDOW
+                return cp;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 托盘图标 + 菜单
+    // ------------------------------------------------------------------
+
+    sealed class TrayContext : ApplicationContext
+    {
+        readonly Settings _settings;
+        readonly NotifyIcon _tray;
+        readonly System.Windows.Forms.Timer _timer;
+        readonly UiInvoker _invoker;
+        readonly PopupForm _popup;
+        readonly ToolStripMenuItem _intervalMenu;
+        readonly ToolStripMenuItem _autoStartItem;
+        readonly ToolStripMenuItem _taskbarItem;
+        readonly ContextMenuStrip _menu;
+        readonly TaskbarWidget _widget;
+
+        sealed class ChargeState
+        {
+            public int Percent;
+            public DateTime LastIncrease;
+            public bool Inferred;
+        }
+
+        const int ChargeHoldMinutes = 10;
+
+        List<DeviceBattery> _devices = new List<DeviceBattery>();
+        DateTime _lastScan = DateTime.MinValue;
+        string _lastError;
+        bool _scanning;
+        readonly HashSet<string> _lowWarned = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        readonly HashSet<string> _critWarned = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        readonly Dictionary<string, ChargeState> _charge = new Dictionary<string, ChargeState>(StringComparer.OrdinalIgnoreCase);
+        readonly bool _openOnStart;
+        bool _opened;
+        readonly DeviceCache _cache;
+        readonly System.Windows.Forms.Timer _hotplugTimer;
+        readonly System.Windows.Forms.Timer _menuGuard;
+        readonly BatteryWatcher _watcher;
+        readonly System.Windows.Forms.Timer _chargeTimer;
+        bool _menuOwnsForeground;
+
+        public TrayContext(bool openOnStart = false)
+        {
+            _openOnStart = openOnStart;
+            _settings = Settings.Load();
+            _cache = DeviceCache.Load();
+            _invoker = new UiInvoker();
+            Microsoft.Win32.SystemEvents.PowerModeChanged += OnPowerModeChanged;
+
+            _hotplugTimer = new System.Windows.Forms.Timer();
+            _hotplugTimer.Interval = 1500;
+            _hotplugTimer.Tick += delegate { _hotplugTimer.Stop(); RefreshNow(); };
+            _invoker.DeviceChanged += delegate
+            {
+                _hotplugTimer.Stop();
+                _hotplugTimer.Start();
+            };
+
+            _popup = new PopupForm();
+            _popup.RefreshRequested += delegate { RefreshNow(); };
+            _popup.ExitRequested += delegate { ExitApp(); };
+
+            ContextMenuStrip menu = new TrayMenu();
+            _menu = menu;
+            menu.Font = new Font("Microsoft YaHei UI", 9f);
+
+            ToolStripMenuItem open = new ToolStripMenuItem("查看外设电量");
+            open.Font = new Font(menu.Font, FontStyle.Bold);
+            open.Click += delegate { ShowPopup(); };
+
+            ToolStripMenuItem refresh = new ToolStripMenuItem("立即刷新");
+            refresh.Click += delegate { RefreshNow(); };
+
+            _intervalMenu = new ToolStripMenuItem("检查间隔");
+            TraySubMenu intervalDrop = new TraySubMenu();
+            intervalDrop.OwnerItem = _intervalMenu;
+            intervalDrop.Font = menu.Font;
+            _intervalMenu.DropDown = intervalDrop;
+            int[] options = new int[] { 1, 3, 6, 12, 24 };
+            foreach (int h in options)
+            {
+                ToolStripMenuItem it = new ToolStripMenuItem(h + " 小时");
+                it.Tag = h;
+                it.Click += delegate(object s, EventArgs e)
+                {
+                    ToolStripMenuItem mi = (ToolStripMenuItem)s;
+                    _settings.IntervalHours = (int)mi.Tag;
+                    _settings.Save();
+                    ApplyInterval();
+                    RefreshNow();
+                };
+                _intervalMenu.DropDownItems.Add(it);
+            }
+
+            _autoStartItem = new ToolStripMenuItem("开机自启动");
+            _autoStartItem.Click += delegate { ToggleAutoStart(); };
+
+            _taskbarItem = new ToolStripMenuItem("在任务栏显示电量");
+            _taskbarItem.Click += delegate { ToggleTaskbarWidget(); };
+
+            ToolStripMenuItem log = new ToolStripMenuItem("打开日志");
+            log.Click += delegate
+            {
+                try { Process.Start("notepad.exe", Settings.LogFile); } catch { }
+            };
+
+            ToolStripMenuItem exit = new ToolStripMenuItem("退出");
+            exit.Click += delegate { ExitApp(); };
+
+            menu.Items.Add(open);
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(refresh);
+            menu.Items.Add(_intervalMenu);
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(_taskbarItem);
+            menu.Items.Add(_autoStartItem);
+            menu.Items.Add(log);
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(exit);
+            menu.Opening += delegate { SyncMenuState(); };
+
+            _tray = new NotifyIcon();
+            _tray.ContextMenuStrip = menu;
+            _tray.Text = "外设电量：正在读取…";
+            _tray.Icon = TrayIcon.Build(new List<DeviceBattery>());
+            _tray.Visible = true;
+            _tray.MouseClick += delegate(object s, MouseEventArgs e)
+            {
+                if (e.Button == MouseButtons.Left) ShowPopup();
+            };
+
+            _widget = new TaskbarWidget(_settings.TaskbarWidget);
+            _widget.Click += delegate
+            {
+                if (_menu.Visible) _menu.Close();
+                ShowPopup();
+            };
+            _widget.RightClick += delegate
+            {
+                try
+                {
+                    if (_menu.Visible) _menu.Close();
+                    _menu.Show(Cursor.Position);
+                    // 尽量让菜单成为前台窗口，点击其他程序时由系统失活机制自动收起
+                    Native.SetForegroundWindow(_menu.Handle);
+                    _menuOwnsForeground = Native.GetForegroundWindow() == _menu.Handle;
+                    _menuGuard.Stop();
+                    _menuGuard.Start();
+                }
+                catch { }
+            };
+
+            // 兜底：即使菜单没拿到前台（被系统前台锁拦住），也确保点击别处能立即收起
+            _menuGuard = new System.Windows.Forms.Timer();
+            _menuGuard.Interval = 40;
+            _menuGuard.Tick += delegate { CheckMenuGuard(); };
+
+            _timer = new System.Windows.Forms.Timer();
+            _timer.Tick += delegate { RefreshNow(); };
+            ApplyInterval();
+
+            _watcher = new BatteryWatcher();
+            _watcher.Changed += delegate
+            {
+                try { _invoker.BeginInvoke((Action)delegate { RefreshNow(); }); }
+                catch (ObjectDisposedException) { }
+            };
+
+            _chargeTimer = new System.Windows.Forms.Timer();
+            _chargeTimer.Interval = 30000;
+            _chargeTimer.Tick += delegate { ExpireInferredCharging(); };
+
+            RefreshNow();
+        }
+
+        void CheckMenuGuard()
+        {
+            if (!_menu.Visible)
+            {
+                _menuGuard.Stop();
+                return;
+            }
+
+            // 只有菜单确实拿到了前台，才按「前台是否仍是菜单」判断失活
+            if (_menuOwnsForeground)
+            {
+                IntPtr fg = Native.GetForegroundWindow();
+                if (fg != IntPtr.Zero && fg != _menu.Handle)
+                {
+                    // 菜单或子菜单本身仍在前台则继续等待；变成其他窗口就收起
+                    Control fgCtl = Control.FromHandle(fg);
+                    if (!(fgCtl is ToolStripDropDown))
+                    {
+                        _menu.Close();
+                        _menuGuard.Stop();
+                        return;
+                    }
+                }
+            }
+
+            // 点击任务栏空白等不会切换前台的情况：检测到鼠标按下且落点不在菜单/子菜单内就收起
+            short lb = Native.GetAsyncKeyState(0x01);
+            short rb = Native.GetAsyncKeyState(0x02);
+            if ((lb & 0x8000) == 0 && (rb & 0x8000) == 0) return;
+
+            Native.POINT p;
+            if (!Native.GetCursorPos(out p)) return;
+            IntPtr hit = Native.WindowFromPoint(p);
+            IntPtr root = hit != IntPtr.Zero ? Native.GetAncestor(hit, 2) : IntPtr.Zero; // GA_ROOT
+            Control hitCtl = root != IntPtr.Zero ? Control.FromHandle(root) : null;
+            if (!(hitCtl is ToolStripDropDown))
+            {
+                _menu.Close();
+                _menuGuard.Stop();
+            }
+        }
+
+        void ApplyInterval()
+        {
+            long ms = (long)_settings.IntervalHours * 60L * 60L * 1000L;
+            if (ms > int.MaxValue) ms = int.MaxValue;
+            _timer.Interval = (int)ms;
+            _timer.Stop();
+            _timer.Start();
+        }
+
+        void SyncMenuState()
+        {
+            foreach (ToolStripItem it in _intervalMenu.DropDownItems)
+            {
+                ToolStripMenuItem mi = it as ToolStripMenuItem;
+                if (mi != null) mi.Checked = ((int)mi.Tag) == _settings.IntervalHours;
+            }
+            _autoStartItem.Checked = AutoStart.IsEnabled();
+            _taskbarItem.Checked = _settings.TaskbarWidget;
+        }
+
+        void ToggleTaskbarWidget()
+        {
+            _settings.TaskbarWidget = !_settings.TaskbarWidget;
+            _settings.Save();
+            _widget.SetEnabled(_settings.TaskbarWidget);
+            SyncMenuState();
+        }
+
+        void ShowPopup()
+        {
+            _popup.SetData(_devices, _lastScan, _lastError);
+            _popup.ShowNearTray();
+        }
+
+        void RefreshNow()
+        {
+            if (_scanning) return;
+            _scanning = true;
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                List<DeviceBattery> list = null;
+                string error = null;
+                try
+                {
+                    list = BatteryReader.Scan();
+                }
+                catch (Exception ex)
+                {
+                    error = ex.Message;
+                }
+
+                try
+                {
+                    _invoker.BeginInvoke((Action)delegate
+                    {
+                        _scanning = false;
+                        ApplyScan(list, error);
+                    });
+                }
+                catch (ObjectDisposedException) { }
+            });
+        }
+
+        void OnPowerModeChanged(object sender, PowerModeChangedEventArgs e)
+        {
+            // 睡眠唤醒后立刻重新读一次，不用等下一个 6 小时
+            if (e.Mode != PowerModes.Resume) return;
+            try
+            {
+                _invoker.BeginInvoke((Action)delegate { RefreshNow(); });
+            }
+            catch (ObjectDisposedException) { }
+        }
+
+        void ApplyScan(List<DeviceBattery> list, string error)
+        {
+            if (list != null)
+            {
+                DateTime now = DateTime.Now;
+                _cache.Update(list, now);
+                _cache.Save();
+
+                List<DeviceBattery> all = new List<DeviceBattery>(list);
+                all.AddRange(_cache.Offline(list, now));
+                ApplyChargingInference(all, now);
+                _devices = all;
+
+                _lastScan = now;
+                _lastError = null;
+                _watcher.SetBaseline(BatteryReader.LastBatterySignature);
+                if (HasInferredCharging())
+                {
+                    if (!_chargeTimer.Enabled) _chargeTimer.Start();
+                }
+                else
+                {
+                    _chargeTimer.Stop();
+                }
+            }
+            else
+            {
+                _lastError = error ?? "读取失败";
+            }
+
+            RefreshViews();
+
+            NotifyLowBattery();
+            WriteLog();
+            ApplyInterval();
+            Memory.Trim();
+
+            if (_openOnStart && !_opened)
+            {
+                _opened = true;
+                ShowPopup();
+            }
+        }
+
+        void RefreshViews()
+        {
+            _tray.Icon = TrayIcon.Build(_devices);
+            _tray.Text = BuildTooltip();
+            _widget.SetDevices(_devices);
+            if (_popup.Visible) _popup.SetData(_devices, _lastScan, _lastError);
+        }
+
+        static string ChargeKey(DeviceBattery d)
+        {
+            if (!string.IsNullOrEmpty(d.Detail)) return d.Detail;
+            return d.Name ?? "";
+        }
+
+        // 蓝牙 HOGP 设备通常只上报电量、不上报充电标志；连续观察到电量上升即推断为正在充电，
+        // 电量下降立即取消，长时间不再上升（例如已充满或已拔线）也自动取消。
+        // 2.4G 鼠标这类能通过硬件协议直接读到充电标志的设备不经过这里。
+        void ApplyChargingInference(List<DeviceBattery> all, DateTime now)
+        {
+            HashSet<string> live = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (DeviceBattery d in all)
+            {
+                if (d.Offline || !d.Percent.HasValue) continue;
+                if (d.Charging.HasValue) continue;
+                string key = ChargeKey(d);
+                live.Add(key);
+
+                ChargeState st;
+                if (!_charge.TryGetValue(key, out st))
+                {
+                    st = new ChargeState();
+                    st.Percent = d.Percent.Value;
+                    _charge[key] = st;
+                    d.Charging = false;
+                    continue;
+                }
+                if (d.Percent.Value > st.Percent)
+                {
+                    st.LastIncrease = now;
+                    st.Inferred = true;
+                }
+                else if (d.Percent.Value < st.Percent)
+                {
+                    st.Inferred = false;
+                    st.LastIncrease = DateTime.MinValue;
+                }
+                st.Percent = d.Percent.Value;
+                if (st.Inferred && (now - st.LastIncrease).TotalMinutes > ChargeHoldMinutes)
+                    st.Inferred = false;
+                d.Charging = st.Inferred;
+            }
+
+            // 断开/休眠的设备不保留推断状态，重新连接后从新基线开始
+            List<string> stale = new List<string>();
+            foreach (string key in _charge.Keys)
+                if (!live.Contains(key)) stale.Add(key);
+            foreach (string key in stale) _charge.Remove(key);
+        }
+
+        bool HasInferredCharging()
+        {
+            foreach (ChargeState st in _charge.Values)
+                if (st.Inferred) return true;
+            return false;
+        }
+
+        void ExpireInferredCharging()
+        {
+            if (!HasInferredCharging())
+            {
+                _chargeTimer.Stop();
+                return;
+            }
+
+            DateTime now = DateTime.Now;
+            bool changed = false;
+            foreach (ChargeState st in _charge.Values)
+            {
+                if (st.Inferred && (now - st.LastIncrease).TotalMinutes > ChargeHoldMinutes)
+                {
+                    st.Inferred = false;
+                    changed = true;
+                }
+            }
+            if (changed)
+            {
+                foreach (DeviceBattery d in _devices)
+                {
+                    if (d.Offline || !d.Percent.HasValue) continue;
+                    ChargeState st;
+                    if (_charge.TryGetValue(ChargeKey(d), out st) && d.Charging == true && !st.Inferred)
+                        d.Charging = false;
+                }
+                RefreshViews();
+            }
+            if (!HasInferredCharging()) _chargeTimer.Stop();
+        }
+
+        void AppendLog(string message)
+        {
+            try
+            {
+                FileInfo fi = new FileInfo(Settings.LogFile);
+                if (fi.Exists && fi.Length > 200 * 1024) fi.Delete();
+                File.AppendAllText(Settings.LogFile,
+                    DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + message + "\r\n",
+                    Encoding.UTF8);
+            }
+            catch { }
+        }
+
+        string BuildTooltip()
+        {
+            if (_lastError != null) return "外设电量：读取失败";
+            if (_devices.Count == 0) return "外设电量：未发现外设";
+
+            List<string> parts = new List<string>();
+            foreach (DeviceBattery d in _devices)
+            {
+                if (d.Offline || !d.Percent.HasValue) continue;
+                parts.Add(d.Name + " " + d.Percent.Value + "%" + (d.Charging == true ? "(充电)" : ""));
+            }
+            if (parts.Count == 0) return "外设电量：设备未上报电量";
+
+            string text = string.Join(" · ", parts.ToArray());
+            if (text.Length > 63) text = text.Substring(0, 60) + "…";
+            return text;
+        }
+
+        void NotifyLowBattery()
+        {
+            foreach (DeviceBattery d in _devices)
+            {
+                if (d.Offline || !d.Percent.HasValue) continue;
+                int p = d.Percent.Value;
+                string key = ChargeKey(d) + "|" + d.Name;
+
+                if (p > 20)
+                {
+                    _lowWarned.Remove(key);
+                    _critWarned.Remove(key);
+                    continue;
+                }
+                if (p > 10)
+                {
+                    // 回到 10% 以上（例如已经插电充到 15%），下次再跌破 10% 时重新提醒
+                    _critWarned.Remove(key);
+                }
+
+                if (p <= 10)
+                {
+                    if (_critWarned.Add(key))
+                    {
+                        _lowWarned.Add(key); // 极低电量提醒已经覆盖普通低电量提醒
+                        string msg = d.Name + " 仅剩 " + p + "%，请立即充电！";
+                        _tray.ShowBalloonTip(8000, "电量极低", msg, ToolTipIcon.Warning);
+                        AppendLog("电量提醒: " + msg);
+                    }
+                }
+                else if (p <= 20)
+                {
+                    if (_lowWarned.Add(key))
+                    {
+                        string msg = d.Name + " 剩余 " + p + "%，记得充电。";
+                        _tray.ShowBalloonTip(6000, "电量偏低", msg, ToolTipIcon.Info);
+                        AppendLog("电量提醒: " + msg);
+                    }
+                }
+            }
+        }
+
+        void WriteLog()
+        {
+            try
+            {
+                FileInfo fi = new FileInfo(Settings.LogFile);
+                if (fi.Exists && fi.Length > 200 * 1024) fi.Delete();
+
+                StringBuilder sb = new StringBuilder();
+                sb.Append(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")).Append("  扫描结果: ");
+                if (_lastError != null)
+                {
+                    sb.Append("失败 - ").Append(_lastError);
+                }
+                else if (_devices.Count == 0)
+                {
+                    sb.Append("未发现外设");
+                }
+                else
+                {
+                    for (int i = 0; i < _devices.Count; i++)
+                    {
+                        if (i > 0) sb.Append(" | ");
+                        DeviceBattery d = _devices[i];
+                        sb.Append(d.Name).Append(' ').Append(d.Kind).Append(' ')
+                          .Append(d.Percent.HasValue ? d.Percent.Value + "%" : "未上报");
+                        if (d.Charging == true) sb.Append("(充电)");
+                        if (d.Offline) sb.Append("(离线)");
+                    }
+                }
+                sb.AppendLine();
+                File.AppendAllText(Settings.LogFile, sb.ToString(), Encoding.UTF8);
+            }
+            catch { }
+        }
+
+        void ToggleAutoStart()
+        {
+            AutoStart.SetEnabled(!AutoStart.IsEnabled());
+            SyncMenuState();
+        }
+
+        void ExitApp()
+        {
+            try { Microsoft.Win32.SystemEvents.PowerModeChanged -= OnPowerModeChanged; } catch { }
+            _timer.Stop();
+            _hotplugTimer.Stop();
+            _menuGuard.Stop();
+            _menuGuard.Dispose();
+            _chargeTimer.Stop();
+            _chargeTimer.Dispose();
+            try { _watcher.Dispose(); } catch { }
+            try { if (_menu.Visible) _menu.Close(); } catch { }
+            _widget.Dispose();
+            _tray.Visible = false;
+            _tray.Dispose();
+            _popup.Dispose();
+            ExitThread();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                if (_tray != null) _tray.Dispose();
+                if (_invoker != null) _invoker.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 内存回收
+    // ------------------------------------------------------------------
+
+    static class Memory
+    {
+        public static void Trim()
+        {
+            try
+            {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+                Native.EmptyWorkingSet(Process.GetCurrentProcess().Handle);
+            }
+            catch { }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 开机自启动 (HKCU Run)
+    // ------------------------------------------------------------------
+
+    static class AutoStart
+    {
+        const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        const string ValueName = "BatteryTray";
+
+        public static bool IsEnabled()
+        {
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKey, false))
+                {
+                    if (k == null) return false;
+                    string v = k.GetValue(ValueName) as string;
+                    return !string.IsNullOrEmpty(v);
+                }
+            }
+            catch { return false; }
+        }
+
+        public static void SetEnabled(bool on)
+        {
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.CreateSubKey(RunKey))
+                {
+                    if (k == null) return;
+                    if (on)
+                        k.SetValue(ValueName, "\"" + Application.ExecutablePath + "\"");
+                    else
+                        k.DeleteValue(ValueName, false);
+                }
+            }
+            catch { }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 托盘图标（运行时绘制，不依赖外部 ico 文件）
+    // ------------------------------------------------------------------
+
+    static class TrayIcon
+    {
+        public static Icon Build(List<DeviceBattery> devices)
+        {
+            int min = -1;
+            foreach (DeviceBattery d in devices)
+            {
+                if (d.Offline || !d.Percent.HasValue) continue;
+                if (min < 0 || d.Percent.Value < min) min = d.Percent.Value;
+            }
+
+            Size size = SystemInformation.SmallIconSize;
+            int w = Math.Max(16, size.Width);
+            int h = Math.Max(16, size.Height);
+
+            using (Bitmap bmp = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            {
+                using (Graphics g = Graphics.FromImage(bmp))
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.Clear(Color.Transparent);
+
+                    Color color;
+                    if (min < 0) color = Color.FromArgb(150, 150, 150);
+                    else if (min <= 20) color = Color.FromArgb(226, 62, 62);
+                    else if (min <= 50) color = Color.FromArgb(232, 149, 24);
+                    else color = Color.FromArgb(52, 176, 92);
+
+                    float pad = w / 16f;
+                    RectangleF body = new RectangleF(pad * 0.8f, pad * 4.2f, pad * 11.6f, pad * 7.6f);
+                    RectangleF nub = new RectangleF(body.Right + pad * 0.35f, pad * 6.4f, pad * 1.5f, pad * 3.2f);
+
+                    using (Pen pen = new Pen(color, Math.Max(1f, pad * 1.1f)))
+                        g.DrawRectangle(pen, body.X, body.Y, body.Width, body.Height);
+                    using (SolidBrush b = new SolidBrush(color))
+                        g.FillRectangle(b, nub);
+
+                    if (min >= 0)
+                    {
+                        float innerW = body.Width - pad * 2.2f;
+                        float fillW = innerW * Math.Max(4, min) / 100f;
+                        RectangleF fill = new RectangleF(body.X + pad * 1.1f, body.Y + pad * 1.1f,
+                            fillW, body.Height - pad * 2.2f);
+                        using (SolidBrush b = new SolidBrush(color))
+                            g.FillRectangle(b, fill);
+                    }
+                    else
+                    {
+                        // 未知电量：画一条斜线
+                        using (Pen pen = new Pen(color, Math.Max(1f, pad * 0.9f)))
+                            g.DrawLine(pen, body.Left + pad, body.Bottom - pad, body.Right - pad, body.Top + pad);
+                    }
+                }
+
+                IntPtr hIcon = bmp.GetHicon();
+                try
+                {
+                    using (Icon tmp = Icon.FromHandle(hIcon))
+                        return (Icon)tmp.Clone();
+                }
+                finally
+                {
+                    Native.DestroyIcon(hIcon);
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 弹出面板
+    // ------------------------------------------------------------------
+
+    sealed class PopupForm : Form
+    {
+        public event EventHandler RefreshRequested;
+        public event EventHandler ExitRequested;
+
+        const int BaseWidth = 344;
+        const int HeaderH = 46;
+        const int RowH = 58;
+        const int HintH = 26;
+        const int FooterH = 54;
+        const int PadX = 18;
+
+        List<DeviceBattery> _devices = new List<DeviceBattery>();
+        DateTime _lastScan = DateTime.MinValue;
+        string _error;
+
+        readonly Button _refreshButton;
+        readonly Button _exitButton;
+        float _scale = 1f;
+
+        public PopupForm()
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            TopMost = true;
+            StartPosition = FormStartPosition.Manual;
+            BackColor = Color.White;
+            DoubleBuffered = true;
+            KeyPreview = true;
+            AutoScaleMode = AutoScaleMode.None;
+            Font = new Font("Microsoft YaHei UI", 9f);
+
+            _refreshButton = MakeButton("立即刷新");
+            _refreshButton.Click += delegate
+            {
+                if (RefreshRequested != null) RefreshRequested(this, EventArgs.Empty);
+            };
+
+            _exitButton = MakeButton("退出");
+            _exitButton.Click += delegate
+            {
+                if (ExitRequested != null) ExitRequested(this, EventArgs.Empty);
+            };
+
+            Controls.Add(_refreshButton);
+            Controls.Add(_exitButton);
+
+            Size = new Size(BaseWidth, HeaderH + FooterH + HintH);
+            LayoutForm();
+        }
+
+        Button MakeButton(string text)
+        {
+            Button b = new Button();
+            b.Text = text;
+            b.FlatStyle = FlatStyle.Flat;
+            b.FlatAppearance.BorderColor = Color.FromArgb(222, 222, 222);
+            b.BackColor = Color.White;
+            b.ForeColor = Color.FromArgb(45, 45, 45);
+            b.Font = new Font("Microsoft YaHei UI", 9f);
+            b.Cursor = Cursors.Hand;
+            b.UseVisualStyleBackColor = false;
+            return b;
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ClassStyle |= 0x00020000; // CS_DROPSHADOW
+                return cp;
+            }
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            _scale = DeviceDpi / 96f;
+            if (_scale <= 0) _scale = 1f;
+            LayoutForm();
+        }
+
+        int S(int v)
+        {
+            return (int)Math.Round(v * _scale);
+        }
+
+        public void SetData(List<DeviceBattery> devices, DateTime lastScan, string error)
+        {
+            _devices = devices ?? new List<DeviceBattery>();
+            _lastScan = lastScan;
+            _error = error;
+            LayoutForm();
+            Invalidate();
+        }
+
+        void LayoutForm()
+        {
+            int rows = Math.Max(1, _devices.Count);
+            bool hasHint = HasUnknown();
+            int height = S(HeaderH) + rows * S(RowH) + (hasHint ? S(HintH) : 0) + S(FooterH);
+
+            Width = S(BaseWidth);
+            Height = height;
+
+            int footerTop = height - S(FooterH);
+            _refreshButton.Bounds = new Rectangle(S(PadX), footerTop + S(12), S(92), S(30));
+            _exitButton.Bounds = new Rectangle(Width - S(PadX) - S(72), footerTop + S(12), S(72), S(30));
+            _refreshButton.Font = new Font("Microsoft YaHei UI", 9f);
+            _exitButton.Font = new Font("Microsoft YaHei UI", 9f);
+
+            if (Visible) PositionNearTray();
+        }
+
+        bool HasUnknown()
+        {
+            foreach (DeviceBattery d in _devices)
+                if (!d.Offline && !d.Percent.HasValue) return true;
+            return false;
+        }
+
+        public void ShowNearTray()
+        {
+            _activated = false;
+            LayoutForm();
+            PositionNearTray();
+            Show();
+            Activate();
+            Native.SetForegroundWindow(Handle);
+            Invalidate();
+        }
+
+        void PositionNearTray()
+        {
+            Rectangle wa = Screen.PrimaryScreen.WorkingArea;
+            try
+            {
+                wa = Screen.FromPoint(Cursor.Position).WorkingArea;
+            }
+            catch { }
+
+            int x = wa.Right - Width - S(10);
+            int y = wa.Bottom - Height - S(10);
+            Location = new Point(x, y);
+        }
+
+        bool _activated;
+
+        protected override void OnActivated(EventArgs e)
+        {
+            _activated = true;
+            base.OnActivated(e);
+        }
+
+        protected override void OnDeactivate(EventArgs e)
+        {
+            base.OnDeactivate(e);
+            if (!_activated) return; // 还没成功激活过（例如被前台锁抢焦点），不要自己关掉
+            _activated = false;
+            Hide();
+            Memory.Trim();
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Escape)
+            {
+                Hide();
+                e.Handled = true;
+            }
+            base.OnKeyDown(e);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+            g.Clear(Color.White);
+
+            using (Font titleFont = new Font("Microsoft YaHei UI", 10.5f, FontStyle.Bold))
+            using (Font smallFont = new Font("Microsoft YaHei UI", 8.25f))
+            using (Font nameFont = new Font("Microsoft YaHei UI", 9.25f))
+            using (Font pctFont = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold))
+            using (SolidBrush dark = new SolidBrush(Color.FromArgb(30, 30, 30)))
+            using (SolidBrush mid = new SolidBrush(Color.FromArgb(120, 120, 120)))
+            using (SolidBrush faint = new SolidBrush(Color.FromArgb(160, 160, 160)))
+            {
+                g.DrawString("外设电量", titleFont, dark, S(PadX), S(14));
+
+                string when = _lastScan == DateTime.MinValue
+                    ? "正在读取…"
+                    : "更新于 " + _lastScan.ToString("MM-dd HH:mm");
+                SizeF ws = g.MeasureString(when, smallFont);
+                g.DrawString(when, smallFont, faint, Width - S(PadX) - ws.Width, S(19));
+
+                if (_error != null)
+                {
+                    using (Font errFont = new Font("Microsoft YaHei UI", 9f))
+                        g.DrawString("读取失败：" + _error, errFont, mid, S(PadX), S(HeaderH) + S(8));
+                }
+                else if (_devices.Count == 0)
+                {
+                    using (Font emptyFont = new Font("Microsoft YaHei UI", 9f))
+                    {
+                        g.DrawString("未发现可显示的外设", emptyFont, mid, S(PadX), S(HeaderH) + S(8));
+                        g.DrawString("确认键盘/鼠标/耳机已连接后点「立即刷新」", smallFont, faint,
+                            S(PadX), S(HeaderH) + S(34));
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < _devices.Count; i++)
+                    {
+                        DeviceBattery d = _devices[i];
+                        int y = S(HeaderH) + i * S(RowH);
+
+                        bool charging = d.Charging == true;
+                        string pct = d.Percent.HasValue ? d.Percent.Value + "%" : "未上报";
+                        if (charging) pct += " 充电中";
+                        SizeF ps = g.MeasureString(pct, pctFont);
+                        float pctLeft = Width - S(PadX) - ps.Width;
+
+                        string label = d.Name;
+                        if (label.Length > 22) label = label.Substring(0, 21) + "…";
+                        g.DrawString(label, nameFont, d.Offline ? mid : dark, S(PadX), y + S(6));
+
+                        if (!string.IsNullOrEmpty(d.Detail))
+                        {
+                            SizeF ns = g.MeasureString(label, nameFont);
+                            float dx = S(PadX) + ns.Width + S(8);
+                            float dw = pctLeft - dx - S(10);
+                            if (dw > S(36))
+                            {
+                                RectangleF dr = new RectangleF(dx, y + S(10), dw, S(18));
+                                using (StringFormat sf = new StringFormat(StringFormatFlags.NoWrap))
+                                {
+                                    sf.Trimming = StringTrimming.EllipsisCharacter;
+                                    g.DrawString(d.Detail, smallFont, faint, dr, sf);
+                                }
+                            }
+                        }
+
+                        Color barColor;
+                        if (d.Offline) barColor = Color.FromArgb(202, 202, 202);
+                        else if (charging) barColor = Color.FromArgb(0, 120, 215);
+                        else if (d.Percent.HasValue) barColor = BarColor(d.Percent.Value);
+                        else barColor = Color.FromArgb(205, 205, 205);
+
+                        Color pctColor;
+                        if (d.Offline) pctColor = Color.FromArgb(150, 150, 150);
+                        else if (d.Percent.HasValue) pctColor = barColor;
+                        else pctColor = Color.FromArgb(165, 165, 165);
+
+                        using (SolidBrush pb = new SolidBrush(pctColor))
+                            g.DrawString(pct, pctFont, pb, pctLeft, y + S(7));
+
+                        Rectangle bar = new Rectangle(S(PadX), y + S(32), Width - S(PadX) * 2, S(8));
+                        using (GraphicsPath bgPath = Rounded(bar, S(4)))
+                        using (SolidBrush bgBrush = new SolidBrush(Color.FromArgb(240, 240, 240)))
+                            g.FillPath(bgBrush, bgPath);
+
+                        if (d.Percent.HasValue)
+                        {
+                            int fillW = (int)(bar.Width * Math.Max(3, d.Percent.Value) / 100.0);
+                            Rectangle fill = new Rectangle(bar.X, bar.Y, Math.Max(fillW, S(6)), bar.Height);
+                            using (GraphicsPath fgPath = Rounded(fill, S(4)))
+                            using (SolidBrush fgBrush = new SolidBrush(barColor))
+                                g.FillPath(fgBrush, fgPath);
+                        }
+                    }
+
+                    if (HasUnknown())
+                    {
+                        int hintY = S(HeaderH) + _devices.Count * S(RowH) + S(4);
+                        RectangleF hr = new RectangleF(S(PadX), hintY, Width - S(PadX) * 2, S(18));
+                        using (StringFormat sf = new StringFormat(StringFormatFlags.NoWrap))
+                        {
+                            sf.Trimming = StringTrimming.EllipsisCharacter;
+                            g.DrawString("灰色项：设备未上报电量（2.4G 接收器常见）",
+                                smallFont, faint, hr, sf);
+                        }
+                    }
+                }
+
+                int footerTop = Height - S(FooterH);
+                using (Pen line = new Pen(Color.FromArgb(238, 238, 238)))
+                    g.DrawLine(line, 0, footerTop, Width, footerTop);
+            }
+        }
+
+        static Color BarColor(int pct)
+        {
+            if (pct <= 20) return Color.FromArgb(226, 62, 62);
+            if (pct <= 50) return Color.FromArgb(232, 149, 24);
+            return Color.FromArgb(52, 176, 92);
+        }
+
+        static GraphicsPath Rounded(Rectangle r, int radius)
+        {
+            GraphicsPath p = new GraphicsPath();
+            if (radius <= 0 || r.Width <= 0 || r.Height <= 0)
+            {
+                p.AddRectangle(r);
+                return p;
+            }
+            int d = Math.Min(radius * 2, Math.Min(r.Width, r.Height));
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+    }
+}
