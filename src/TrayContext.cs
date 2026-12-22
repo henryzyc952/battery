@@ -32,8 +32,10 @@ namespace BatteryTray
         {
             public int Percent;
             public DateTime LastIncrease;
-            public int Rises;      // 连续小幅上升的次数
+            public DateTime RiseStart;  // 本轮连续上升的起点时间
+            public int Rises;           // 连续小幅上升的次数
             public bool Inferred;
+            public DateTime NoisyUntil; // 该时间之前不推断充电（近期出现大幅波动）
         }
 
         sealed class StabilityState
@@ -47,8 +49,10 @@ namespace BatteryTray
 
         const int ChargeHoldMinutes = 10;
         const int ChargeRiseWindowMinutes = 15; // 两次上升间隔太久就不算连续
-        const int ChargeMinRises = 2;           // 至少连续两次上升才推断充电
+        const int ChargeMinRises = 4;           // 至少连续四次上升才推断充电
+        const int ChargeMinRiseSpanMinutes = 2; // 连续上升至少跨越 2 分钟，排除短时快速跳变
         const int ChargeMaxStep = 2;            // 单次跳变超过 2% 视为读数抖动
+        const int ChargeNoisyMinutes = 30;      // 出现大幅波动后暂停充电推断的时长
         const int StableMaxStep = 2;            // 蓝牙读数单次变化超过 2% 视为可疑跳变
         const int StableConfirmScans = 2;       // 大跳变需连续两次相同读数才采纳
         const int StablePendingMinutes = 5;     // 待确认读数超过 5 分钟则重新计数
@@ -563,7 +567,8 @@ namespace BatteryTray
             return DeviceCache.CacheKey(d);
         }
 
-        // 蓝牙 HOGP 设备通常只上报电量、不上报充电标志；连续观察到电量上升即推断为正在充电，
+        // 蓝牙 HOGP 设备通常只上报电量、不上报充电标志；连续观察到四次小幅上升才推断为正在充电，
+        // 近期出现超过 2% 的大幅波动（如 84% → 73%）时暂停推断 30 分钟，避免把 BLE 读数抖动当成充电；
         // 电量下降立即取消，长时间不再上升（例如已充满或已拔线）也自动取消。
         // 2.4G 鼠标这类能通过硬件协议直接读到充电标志的设备不经过这里。
         void ApplyChargingInference(List<DeviceBattery> all, DateTime now)
@@ -585,46 +590,71 @@ namespace BatteryTray
                     d.Charging = false;
                     continue;
                 }
+                bool wasNoisy = now < st.NoisyUntil;
                 if (d.Percent.Value > st.Percent)
                 {
                     int delta = d.Percent.Value - st.Percent;
                     if (delta > ChargeMaxStep)
                     {
                         // 蓝牙电量经常出现缓存/重连造成的整段跳变（例如 76% → 85%），
-                        // 这种跳变不能当成充电，只把它当作新的基线。
+                        // 这种跳变不能当成充电，并把该设备视为近期读数不稳定。
                         if (st.Inferred)
                             AppendLog(d.Name + " 电量跳变（" + st.Percent + "% → " + d.Percent.Value + "%），取消充电状态");
+                        else if (!wasNoisy)
+                            AppendLog(d.Name + " 电量大幅波动（" + st.Percent + "% → " + d.Percent.Value + "%），" + ChargeNoisyMinutes + " 分钟内不推断充电");
+                        st.NoisyUntil = now.AddMinutes(ChargeNoisyMinutes);
                         st.Rises = 0;
                         st.Inferred = false;
                         st.LastIncrease = DateTime.MinValue;
+                        st.RiseStart = DateTime.MinValue;
                     }
-                    else
+                    else if (!wasNoisy)
                     {
                         // 两次上升间隔太久（例如隔了几个小时才 +1%）不算连续充电
                         if (st.Rises > 0 && (now - st.LastIncrease).TotalMinutes > ChargeRiseWindowMinutes)
+                        {
                             st.Rises = 0;
+                            st.RiseStart = DateTime.MinValue;
+                        }
+                        if (st.Rises == 0) st.RiseStart = now;
                         st.Rises++;
                         st.LastIncrease = now;
-                        if (st.Rises >= ChargeMinRises && !st.Inferred)
+                        if (st.Rises >= ChargeMinRises && !st.Inferred &&
+                            (now - st.RiseStart).TotalMinutes >= ChargeMinRiseSpanMinutes)
                         {
                             st.Inferred = true;
                             AppendLog(d.Name + " 电量连续上升（" + st.Percent + "% → " + d.Percent.Value + "%），推断为充电中");
                         }
                     }
+                    else
+                    {
+                        st.Rises = 0;
+                        st.LastIncrease = DateTime.MinValue;
+                        st.RiseStart = DateTime.MinValue;
+                    }
                 }
                 else if (d.Percent.Value < st.Percent)
                 {
+                    int drop = st.Percent - d.Percent.Value;
                     if (st.Inferred)
                         AppendLog(d.Name + " 电量下降（" + st.Percent + "% → " + d.Percent.Value + "%），取消充电状态");
+                    if (drop > ChargeMaxStep)
+                    {
+                        if (!wasNoisy && !st.Inferred)
+                            AppendLog(d.Name + " 电量大幅波动（" + st.Percent + "% → " + d.Percent.Value + "%），" + ChargeNoisyMinutes + " 分钟内不推断充电");
+                        st.NoisyUntil = now.AddMinutes(ChargeNoisyMinutes);
+                    }
                     st.Inferred = false;
                     st.Rises = 0;
                     st.LastIncrease = DateTime.MinValue;
+                    st.RiseStart = DateTime.MinValue;
                 }
                 st.Percent = d.Percent.Value;
                 if (st.Inferred && (now - st.LastIncrease).TotalMinutes > ChargeHoldMinutes)
                 {
                     st.Inferred = false;
                     st.Rises = 0;
+                    st.RiseStart = DateTime.MinValue;
                 }
                 d.Charging = st.Inferred;
             }
@@ -658,6 +688,9 @@ namespace BatteryTray
                 if (st.Inferred && (now - st.LastIncrease).TotalMinutes > ChargeHoldMinutes)
                 {
                     st.Inferred = false;
+                    st.Rises = 0;
+                    st.LastIncrease = DateTime.MinValue;
+                    st.RiseStart = DateTime.MinValue;
                     changed = true;
                 }
             }
