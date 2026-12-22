@@ -51,7 +51,7 @@ Windows 任务栏托盘小工具：在任务栏托盘左侧内联显示键盘、
 
 ## 使用
 
-先编译（见下方「编译」），再运行：
+仓库已包含编译好的 `dist\BatteryTray.exe`，可直接运行；也可以按下方「编译」自行构建：
 
 ```powershell
 # 直接运行（出现在任务栏托盘）
@@ -85,14 +85,5 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 - 源码为 C# 5 语法：不要使用 `$""`、`?.`、`nameof`、表达式体成员。
 - 产物：`dist\BatteryTray.exe`。
 
-## 参考项目
-
-- [Igor-Chernykh/Wireless_Device-Battery-Monitor](https://github.com/Igor-Chernykh/Wireless_Device-Battery-Monitor)：
-  多品牌外设电量读取思路；其中富芮坤/同芯片 2.4G 接收器的查询帧与应答解析、离线保留上次电量、
-  设备热插拔后刷新，以及任务栏内联 widget 的布局/定位/分层窗口方案被参考/采纳。
-- [WXH666-bit/DeskPerch — docs/LANGTU-M8.md](https://github.com/WXH666-bit/DeskPerch/blob/main/docs/LANGTU-M8.md)：
-  狼途 M8 网页驱动的 `FF01:0010` 电量查询命令与应答偏移。
-- [late-autumn-gif/mousedock](https://github.com/late-autumn-gif/mousedock/blob/main/docs/SUPPORTED-DEVICES.md)：
-  同接收器方案的 6 字节查询帧参考。
-
 > 说明：本项目为独立源码仓库，地址：<https://github.com/henryzyc952/battery>。
+> 编译好的程序可直接下载：<https://github.com/henryzyc952/battery/raw/main/dist/BatteryTray.exe>。

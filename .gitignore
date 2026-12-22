@@ -1,4 +1,4 @@
-dist/
-*.exe
+dist/*
+!dist/BatteryTray.exe
 *.pdb
 *.log
