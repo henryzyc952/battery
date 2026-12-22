@@ -2452,10 +2452,14 @@ namespace BatteryTray
         {
             public int Percent;
             public DateTime LastIncrease;
+            public int Rises;      // 连续小幅上升的次数
             public bool Inferred;
         }
 
         const int ChargeHoldMinutes = 10;
+        const int ChargeRiseWindowMinutes = 15; // 两次上升间隔太久就不算连续
+        const int ChargeMinRises = 2;           // 至少连续两次上升才推断充电
+        const int ChargeMaxStep = 2;            // 单次跳变超过 2% 视为读数抖动
 
         List<DeviceBattery> _devices = new List<DeviceBattery>();
         DateTime _lastScan = DateTime.MinValue;
@@ -2834,17 +2838,45 @@ namespace BatteryTray
                 }
                 if (d.Percent.Value > st.Percent)
                 {
-                    st.LastIncrease = now;
-                    st.Inferred = true;
+                    int delta = d.Percent.Value - st.Percent;
+                    if (delta > ChargeMaxStep)
+                    {
+                        // 蓝牙电量经常出现缓存/重连造成的整段跳变（例如 76% → 85%），
+                        // 这种跳变不能当成充电，只把它当作新的基线。
+                        if (st.Inferred)
+                            AppendLog(d.Name + " 电量跳变（" + st.Percent + "% → " + d.Percent.Value + "%），取消充电状态");
+                        st.Rises = 0;
+                        st.Inferred = false;
+                        st.LastIncrease = DateTime.MinValue;
+                    }
+                    else
+                    {
+                        // 两次上升间隔太久（例如隔了几个小时才 +1%）不算连续充电
+                        if (st.Rises > 0 && (now - st.LastIncrease).TotalMinutes > ChargeRiseWindowMinutes)
+                            st.Rises = 0;
+                        st.Rises++;
+                        st.LastIncrease = now;
+                        if (st.Rises >= ChargeMinRises && !st.Inferred)
+                        {
+                            st.Inferred = true;
+                            AppendLog(d.Name + " 电量连续上升（" + st.Percent + "% → " + d.Percent.Value + "%），推断为充电中");
+                        }
+                    }
                 }
                 else if (d.Percent.Value < st.Percent)
                 {
+                    if (st.Inferred)
+                        AppendLog(d.Name + " 电量下降（" + st.Percent + "% → " + d.Percent.Value + "%），取消充电状态");
                     st.Inferred = false;
+                    st.Rises = 0;
                     st.LastIncrease = DateTime.MinValue;
                 }
                 st.Percent = d.Percent.Value;
                 if (st.Inferred && (now - st.LastIncrease).TotalMinutes > ChargeHoldMinutes)
+                {
                     st.Inferred = false;
+                    st.Rises = 0;
+                }
                 d.Charging = st.Inferred;
             }
 
