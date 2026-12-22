@@ -2800,6 +2800,7 @@ namespace BatteryTray
             MenuStyle.LayoutMenu(intervalDrop, 116);
             menu.Resize += delegate { MenuStyle.ApplyRoundedRegion(menu); };
             menu.Opened += delegate { MenuStyle.ApplyRoundedRegion(menu); };
+            menu.Closed += delegate { Memory.Trim(); };
             intervalDrop.Resize += delegate { MenuStyle.ApplyRoundedRegion(intervalDrop); };
             intervalDrop.Opened += delegate { MenuStyle.ApplyRoundedRegion(intervalDrop); };
 
@@ -3443,7 +3444,7 @@ namespace BatteryTray
                 {
                     // 蓝牙监听可能每十几秒就触发一次扫描：工作集正常时最多 5 分钟回收一次，
                     // 打开过面板/菜单等导致工作集偏高时尽快回收（回收后工作集回落，后续恢复 5 分钟节流）。
-                    bool high = p.WorkingSet64 > 24L * 1024 * 1024;
+                    bool high = p.WorkingSet64 > 16L * 1024 * 1024;
                     double minMinutes = high ? 0.1 : 5.0;
                     if (_lastTrim != DateTime.MinValue && (now - _lastTrim).TotalMinutes < minMinutes) return;
                     _lastTrim = now;
